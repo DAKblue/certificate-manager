@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}证件分类{% endblock %}
+{% block content %}
+<div class="page-heading">
+  <div><span class="eyebrow">ORGANIZE</span><h1>证件分类</h1><p class="muted">所有分类均可改名。删除有证件的分类时，可将证件一并转入其他分类。</p></div>
+</div>
+<div class="settings-grid">
+  <section class="panel">
+    <div class="panel-heading">
+      <div><span class="eyebrow">CATEGORIES</span><h2>当前类别</h2></div>
+      <div class="category-heading-actions">
+        <span class="month-count">{{ categories|length }} 个</span>
+        <button class="button button-secondary category-manage-toggle" type="button" data-category-manage-toggle aria-expanded="false" aria-controls="category-list">
+          <span data-category-manage-label>管理分类</span><span class="category-manage-chevron" aria-hidden="true">⌄</span>
+        </button>
+      </div>
+    </div>
+    <div class="category-list" id="category-list">
+      {% for category in categories %}
+      <div class="category-item">
+        <span class="category-mark">{{ "%02d"|format(loop.index) }}</span>
+        <div class="category-item-main">
+          <strong>{{ category.name }}</strong>
+          <small>{{ category.certificate_count }} 条证件</small>
+        </div>
+        <form method="post" action="{{ url_for('categories.rename', category_id=category.id) }}" class="category-rename-form">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+          <div class="category-name-control">
+            <label class="visually-hidden" for="category-name-{{ category.id }}">类别名称</label>
+            <input id="category-name-{{ category.id }}" name="name" maxlength="40" required value="{{ category.name }}">
+            <small>{{ category.certificate_count }} 条证件 · {% if category.is_builtin %}原预设类别{% else %}自定义类别{% endif %}</small>
+          </div>
+          <button class="button button-secondary category-save-button" type="submit">保存名称</button>
+        </form>
+        {% if categories|length > 1 %}
+        <details class="category-delete">
+          <summary class="category-delete-trigger" title="删除分类">删除</summary>
+          <form method="post" action="{{ url_for('categories.delete', category_id=category.id) }}" class="category-delete-panel" data-confirm="确定删除“{{ category.name }}”吗？{% if category.certificate_count %}其中 {{ category.certificate_count }} 条证件将转入所选类别。{% endif %}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            {% if category.certificate_count %}
+            <p>此类别有 <strong>{{ category.certificate_count }}</strong> 条证件，请选择转入类别。</p>
+            <label class="visually-hidden" for="category-target-{{ category.id }}">证件转入类别</label>
+            <select id="category-target-{{ category.id }}" name="target_category_id" required aria-label="选择证件转入类别">
+              <option value="">转入类别…</option>
+              {% for target in categories if target.id != category.id %}
+              <option value="{{ target.id }}">{{ target.name }}</option>
+              {% endfor %}
+            </select>
+            {% else %}
+            <p>此类别没有关联证件。</p>
+            {% endif %}
+            <button class="button button-danger-outline" type="submit">确认删除</button>
+          </form>
+        </details>
+        {% else %}
+        <span class="category-last-note" title="系统至少保留一个分类">仅剩分类</span>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+  <section class="panel form-panel">
+    <div class="panel-heading"><div><span class="eyebrow">CUSTOM</span><h2>添加自定义类别</h2></div><span class="document-icon">＋</span></div>
+    <p class="muted">最多40个字符。新增后可随时改名或删除。</p>
+    <form method="post" class="stack-form category-form">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+      <label class="field"><span>类别名称</span><input name="name" maxlength="40" required placeholder="例如：出国材料"></label>
+      <button class="button button-primary" type="submit">添加类别 <span>→</span></button>
+    </form>
+    <div class="notice notice-soft">删除分类时可将关联证件转入其他分类。系统至少保留一个分类。</div>
+  </section>
+</div>
+{% endblock %}

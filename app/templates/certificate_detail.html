@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}{{ certificate.name }}{% endblock %}
+{% block content %}
+<div class="page-heading detail-heading">
+  <div><a class="back-link" href="{{ url_for('certificates.index') }}">← 返回我的证件</a><span class="eyebrow">DOCUMENT RECORD</span><div class="detail-title-line"><h1>{{ certificate.name }}</h1><span class="status-pill status-{{ certificate.status }}">{{ certificate.status_label }}</span></div><p class="muted">{{ certificate.category_name }} <span class="separator">/</span> {{ certificate.certificate_type }}</p></div>
+  <div class="heading-actions"><a class="button button-secondary" href="{{ url_for('certificates.edit', certificate_id=certificate.id) }}">编辑</a><form method="post" action="{{ url_for('certificates.delete', certificate_id=certificate.id) }}" data-confirm="确定删除这条证件及其附件吗？"><input type="hidden" name="_csrf_token" value="{{ csrf_token }}"><button class="button button-danger-outline" type="submit">删除</button></form></div>
+</div>
+
+<div class="detail-grid">
+  <section class="panel detail-panel">
+    <div class="panel-heading"><div><span class="eyebrow">INFORMATION</span><h2>证件信息</h2></div><span class="document-icon large">▧</span></div>
+    <dl class="detail-list">
+      <div><dt>证件名称</dt><dd>{{ certificate.name }}</dd></div>
+      <div><dt>类别</dt><dd>{{ certificate.category_name }}</dd></div>
+      <div><dt>证件类型</dt><dd>{{ certificate.certificate_type }}</dd></div>
+      <div><dt>证件编号</dt><dd class="number-reveal">{{ certificate.display_number }} <a href="{{ url_for('certificates.detail', certificate_id=certificate.id, show_number=0 if show_number else 1) }}">{{ "隐藏" if show_number else "显示" }}</a></dd></div>
+      <div><dt>签发日期</dt><dd>{{ certificate.issue_date or "未填写" }}</dd></div>
+      <div><dt>有效期类型</dt><dd>{{ {"dated":"有截止日期", "no_expiry":"长期有效", "unknown":"暂不清楚"}[certificate.expiry_kind] }}</dd></div>
+      <div><dt>有效期至</dt><dd>{{ certificate.expiry_date or "未填写" }}</dd></div>
+      <div><dt>剩余时间</dt><dd>{% if certificate.remaining_days is not none %}{% if certificate.remaining_days < 0 %}已过期 {{ -certificate.remaining_days }} 天{% else %}{{ certificate.remaining_days }} 天{% endif %}{% else %}—{% endif %}</dd></div>
+      <div><dt>签发机构</dt><dd>{{ certificate.issuer or "未填写" }}</dd></div>
+      <div class="detail-note"><dt>备注</dt><dd>{{ certificate.remark or "暂无备注" }}</dd></div>
+    </dl>
+  </section>
+
+  <section class="panel">
+    <div class="panel-heading"><div><span class="eyebrow">LOCAL FILES</span><h2>电子附件</h2></div><span class="file-count">{{ certificate.attachments|length }}/5</span></div>
+    {% if certificate.attachments %}
+    <div class="attachment-list">
+      {% for file in certificate.attachments %}
+      <div class="attachment-item">
+        <span class="file-icon {% if file.media_type == 'application/pdf' %}pdf-icon{% endif %}">{% if file.media_type == 'application/pdf' %}PDF{% else %}IMG{% endif %}</span>
+        <a href="{{ url_for('attachments.open_attachment', attachment_id=file.id) }}" target="_blank" rel="noopener"><strong>{{ file.original_name }}</strong><small>{{ (file.size_bytes / 1024)|round(0)|int }} KB · 本机文件</small></a>
+        <form method="post" action="{{ url_for('attachments.delete_attachment', attachment_id=file.id) }}" data-confirm="确定删除这个附件吗？"><input type="hidden" name="_csrf_token" value="{{ csrf_token }}"><button class="icon-button" type="submit" aria-label="删除附件">×</button></form>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty-state compact attachment-empty"><span class="empty-icon">⌑</span><strong>还没有附件</strong><small>添加图片或 PDF，留存在这台设备。</small></div>
+    {% endif %}
+    {% if certificate.attachments|length < 5 %}
+    <form method="post" action="{{ url_for('attachments.upload', certificate_id=certificate.id) }}" enctype="multipart/form-data" class="upload-form" data-auto-upload>
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+      <label class="button button-primary file-picker"><span data-upload-label>选择并上传附件</span><input type="file" name="attachment" accept=".jpg,.jpeg,.png,.webp,.pdf" required aria-label="选择图片或PDF附件"></label>
+      <p class="upload-status" data-upload-status role="status" aria-live="polite">选中文件后会立即上传。</p>
+      <small>支持 JPG、PNG、WEBP、PDF；单个文件不超过10 MB，每条证件最多5个。</small>
+      <noscript><button class="button button-primary" type="submit">上传所选附件</button></noscript>
+    </form>
+    {% else %}
+    <p class="upload-limit-notice">已达到每条证件5个附件的上限。删除已有附件后即可继续添加。</p>
+    {% endif %}
+    <div class="detail-reminder"><span class="status-dot dot-amber"></span><div><strong>{% if certificate.reminder_enabled %}提前 {{ certificate.remind_days }} 天提醒{% else %}未开启到期提醒{% endif %}</strong><small>提醒在打开软件后显示于提醒中心</small></div></div>
+  </section>
+</div>
+{% endblock %}

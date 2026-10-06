@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}首次设置{% endblock %}
+{% block auth_content %}
+<div class="auth-form-wrap">
+  <span class="eyebrow">FIRST-TIME SETUP</span>
+  <h2>创建本机账户</h2>
+  <p class="muted">账户仅用于进入本机软件，不会上传到云端。</p>
+  <form method="post" class="stack-form">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <label>用户名<input name="username" autocomplete="username" minlength="3" maxlength="40" required autofocus></label>
+    <label>设置密码<input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+    <div class="notice notice-soft">登录保护软件界面。数据库及附件是本机文件，当前版本不提供文件加密。</div>
+    <button class="button button-primary button-wide" type="submit">创建账户 <span>→</span></button>
+  </form>
+</div>
+{% endblock %}

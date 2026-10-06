@@ -1,0 +1,37 @@
+# Python and editor/build caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Nuitka / PySide deployment output
+build/
+dist/
+*.build/
+*.dist/
+__pyside6_deploy__/
+*.spec.bak
+release-candidate/
+
+# Local application data (source runs and portable EXE runs)
+instance/
+attachments/
+backups/
+exports/
+logs/
+app.db*
+*.sqlite
+*.sqlite3
+secret.key
+证件管家.lock
+*.log
+*.bak
+
+# Archives and operating-system metadata
+*.zip
+Thumbs.db
+.DS_Store
