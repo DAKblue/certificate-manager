@@ -6,7 +6,8 @@ import unittest
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtGui import QImage, QColor
 from PySide6.QtWidgets import QApplication, QPushButton, QLineEdit, QFileDialog, QLabel
 from app.db import initialize_database
@@ -14,8 +15,9 @@ from app.runtime import configure_runtime
 from app.services import certificate_service, category_service, account_service, backup_service
 from desktop_ui.theme import ThemeManager
 from desktop_ui.widgets import BusyDialog, choose_open_file, choose_open_files, choose_save_file
-from desktop_ui.pages import CategoryPage, ReminderPage, DataPage
-from desktop_ui.dialogs import AboutDialog, CertificateDialog, CertificateDetailsDialog, LoginDialog
+from desktop_ui.pages import DashboardPage, CertificatePage, CategoryPage, ReminderPage, DataPage
+from desktop_ui.icons import category_icon_name
+from desktop_ui.dialogs import format_file_size, AboutDialog, CertificateDialog, CertificateDetailsDialog, LoginDialog
 from desktop_ui.window import MainWindow
 from desktop_ui.fonts import load_application_font
 
@@ -52,6 +54,63 @@ class NativeRedesignTests(unittest.TestCase):
             number="SYNTHETIC-123456", issue_date="", expiry_kind="dated",
             expiry_date=(date.today()+timedelta(days=days)).isoformat(), issuer="虚构机构",
             reminder_enabled=True, remind_days=str(remind), remark="仅测试"))
+
+    def test_dashboard_expiry_banner_and_table_text(self):
+        dashboard = self.keep(DashboardPage())
+        dashboard.refresh()
+        self.assertTrue(dashboard.expired_notice.isHidden())
+        for days in (-8, 0, 12):
+            self.record(days)
+        dashboard.refresh()
+        self.assertFalse(dashboard.expired_notice.isHidden())
+        self.assertTrue(dashboard.expired_notice.property("alertBanner"))
+        page = self.keep(CertificatePage())
+        page.refresh()
+        self.assertEqual(page.table.verticalHeader().defaultSectionSize(), 58)
+        self.assertEqual(page.table.horizontalHeader().height(), 38)
+        self.assertEqual({page.table.item(i, 4).text() for i in range(3)}, {"逾期 8 天", "今天到期", "12 天"})
+
+    def test_category_icons_and_file_units(self):
+        for name, icon in [("护照", "certificates"), ("毕业证", "education"), ("驾驶证", "transport"),
+                           ("社保证明", "shield"), ("资格证", "award"), ("其它", "categories")]:
+            self.assertEqual(category_icon_name(name), icon)
+        self.assertEqual(format_file_size(512), "512 B")
+        self.assertEqual(format_file_size(1536), "1.5 KB")
+        self.assertEqual(format_file_size(2**20), "1.0 MB")
+
+    def test_new_record_with_files_and_image_preview(self):
+        image = self.paths.root / "demo.png"
+        picture = QImage(80, 40, QImage.Format.Format_RGB32)
+        picture.fill(QColor("blue"))
+        self.assertTrue(picture.save(str(image)))
+        pdf = self.paths.root / "demo.pdf"
+        pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+        dialog = self.keep(CertificateDialog(self.categories))
+        dialog.name_edit.setText("附件测试")
+        dialog.type_edit.setText("证明")
+        dialog.file_list.files_dropped.emit([str(image), str(pdf), str(image)])
+        dialog._save()
+        self.assertEqual(dialog.upload_errors, [])
+        self.assertEqual(dialog.uploaded_count, 2)
+        details = self.keep(CertificateDetailsDialog(dialog.saved_id))
+        details.show()
+        self.assertEqual(details.tabs.tabText(1), "电子附件 · 2")
+        details.tabs.setCurrentIndex(1)
+        self.assertEqual(details.attachments.iconSize().width(), 44)
+        for i in range(2):
+            self.assertFalse(details.attachments.item(i).icon().isNull())
+        details.attachments.setCurrentRow(0)
+        details._open()
+        details.canvas.zoom_in()
+        self.assertGreater(details.canvas.zoom, 1)
+        details.canvas.rotate()
+        self.assertEqual(details.canvas.rotation, 90)
+        details.canvas.fit_to_window()
+        self.assertEqual(details.canvas.zoom, 1)
+        self.app.processEvents()
+        QTest.keyClick(details, Qt.Key.Key_Escape)
+        self.assertEqual(details.sections.currentIndex(), 1)
+        self.assertTrue(details.isVisible())
 
     def test_about_dialog_in_both_themes(self):
         for mode in ("light", "dark"):

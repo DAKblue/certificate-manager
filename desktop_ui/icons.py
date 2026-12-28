@@ -20,6 +20,19 @@ def create_app_icon():
     return QIcon(pixmap)
 
 
+def category_icon_name(name: str) -> str:
+    for icon, words in (
+        ("certificates", ("身份", "出行", "护照")),
+        ("education", ("学习", "学历", "毕业")),
+        ("transport", ("驾驶", "交通", "车")),
+        ("shield", ("社保", "医保", "金融", "保险")),
+        ("award", ("资格", "技能", "职称", "证")),
+    ):
+        if any(word in name for word in words):
+            return icon
+    return "categories"
+
+
 def line_icon(name, color="#637085"):
     pixmap = QPixmap(48, 48)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -71,6 +84,47 @@ def line_icon(name, color="#637085"):
         painter.setBrush(QColor(color)); painter.setPen(Qt.PenStyle.NoPen)
         for x in (5, 12, 19):
             painter.drawEllipse(QPointF(x, 12), 1.5, 1.5)
+    elif name == "shield":
+        path = QPainterPath(QPointF(12, 2))
+        path.lineTo(20, 5); path.cubicTo(20, 14, 19, 17, 12, 22)
+        path.cubicTo(5, 17, 4, 14, 4, 5); path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawLine(8, 11, 11, 14); painter.drawLine(11, 14, 16, 9)
+    elif name == "copy":
+        painter.drawRoundedRect(QRectF(8, 8, 13, 13), 2, 2)
+        painter.drawLine(4, 15, 3, 15); painter.drawLine(3, 15, 3, 3)
+        painter.drawLine(3, 3, 15, 3); painter.drawLine(15, 3, 15, 4)
+    elif name == "trash":
+        painter.drawLine(3, 6, 21, 6); painter.drawLine(9, 3, 15, 3)
+        painter.drawRoundedRect(QRectF(6, 6, 12, 15), 2, 2)
+        for x in (10, 14):
+            painter.drawLine(x, 10, x, 17)
+    elif name == "watermark":
+        path = QPainterPath(QPointF(12, 2))
+        path.cubicTo(10, 6, 5, 10, 5, 14)
+        path.cubicTo(5, 24, 19, 24, 19, 14)
+        path.cubicTo(19, 10, 14, 6, 12, 2)
+        painter.drawPath(path)
+        painter.drawArc(QRectF(8, 10, 8, 8), 180*16, 80*16)
+    elif name == "lock":
+        painter.drawRoundedRect(QRectF(5, 10, 14, 11), 2, 2)
+        painter.drawArc(QRectF(8, 3, 8, 14), 0, 180*16)
+        painter.drawLine(12, 14, 12, 17)
+    elif name == "info":
+        painter.drawEllipse(QRectF(3, 3, 18, 18))
+        painter.drawPoint(12, 8); painter.drawLine(12, 11, 12, 16)
+    elif name == "rotate":
+        painter.drawArc(QRectF(4, 4, 16, 16), 45*16, 290*16)
+        painter.drawLine(18, 2, 18, 7); painter.drawLine(18, 7, 13, 7)
+    elif name == "document":
+        painter.drawRoundedRect(QRectF(5, 2, 14, 20), 2, 2)
+        for y in (8, 12, 16):
+            painter.drawLine(9, y, 15, y)
+    elif name in ("zoom_in", "zoom_out"):
+        painter.drawEllipse(QRectF(3, 3, 14, 14))
+        painter.drawLine(15, 15, 21, 21); painter.drawLine(7, 10, 13, 10)
+        if name == "zoom_in":
+            painter.drawLine(10, 7, 10, 13)
     elif name == "search":
         painter.drawEllipse(QRectF(4, 3, 12, 12))
         painter.drawLine(14, 14, 21, 21)

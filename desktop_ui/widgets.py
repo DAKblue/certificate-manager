@@ -361,6 +361,25 @@ class SegmentChoice(QFrame):
         i=len(self.items); self.items.append((item,data)); self.group.addButton(item,i); self.row.addWidget(item,1)
         if self.index<0: self.setCurrentIndex(0)
 
+    @property
+    def currentChanged(self):
+        return self.currentIndexChanged
+
+    def addTab(self, text):
+        index = self.count()
+        self.addItem(text, index)
+        return index
+
+    def count(self):
+        return len(self.items)
+
+    def setTabText(self, index, text):
+        if 0 <= index < self.count():
+            self.items[index][0].setText(text)
+
+    def tabText(self, index):
+        return self.items[index][0].text() if 0 <= index < self.count() else ""
+
     def currentData(self): return self.items[self.index][1]
     def currentIndex(self): return self.index
     def findData(self, data): return next((i for i,(_,d) in enumerate(self.items) if d==data),-1)

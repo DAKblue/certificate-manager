@@ -11,10 +11,10 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
 from app.runtime import get_runtime_paths
 from app.services import certificate_service, category_service, backup_service, data_service
 from .dialogs import CertificateDialog, CertificateDetailsDialog, RecycleBinDialog, move_to_bin
-from .widgets import (copy_number, choose_open_file, label, button, card, NativeDialog, BusyDialog, confirm,
+from .widgets import (show_toast, copy_number, choose_open_file, label, button, card, NativeDialog, BusyDialog, confirm,
                       EmptyState, CategoryEntry, FilterBar, ElidedLabel, RoundedMenu)
 from .theme import theme
-from .icons import line_icon
+from .icons import category_icon_name, line_icon
 
 
 def _clear_layout(layout):
@@ -63,12 +63,18 @@ class Page(QWidget):
         if category_id is not None:
             dialog.category_combo.setCurrentIndex(max(0, dialog.category_combo.findData(category_id)))
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.open_record(dialog.saved_id, attachments=True)
+            if dialog.upload_errors:
+                QMessageBox.warning(self, "证件已保存，部分附件未添加",
+                                    "\n".join(dialog.upload_errors) + "\n请在电子附件中重新添加。")
+            if not dialog.uploaded_count:
+                self.open_record(dialog.saved_id, attachments=True)
             self.refresh()
             if isinstance(self, CertificatePage):
                 self.table.focus_record(dialog.saved_id)
             else:
                 self.navigate.emit(1, {"record_id": dialog.saved_id})
+            if dialog.uploaded_count:
+                show_toast(self, f"已保存证件并添加 {dialog.uploaded_count} 个附件")
 
     def _selected_id(self):
         row = self.table.currentRow()
@@ -122,20 +128,23 @@ class RecordDelegate(QStyledItemDelegate):
             return
         if data[0] == "title":
             font = QFont(option.font)
+            font.setPixelSize(14)
             font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(font)
             painter.setPen(QColor(t["fg"]))
             name = painter.fontMetrics().elidedText(data[1], Qt.TextElideMode.ElideRight, rect.width())
             painter.drawText(rect.adjusted(0,0,0,-16), Qt.AlignmentFlag.AlignVCenter, name)
-            font.setWeight(QFont.Weight.Normal); font.setPixelSize(16)
+            font.setWeight(QFont.Weight.Normal); font.setPixelSize(12)
             painter.setFont(font); painter.setPen(QColor(t["muted"]))
             subtitle = painter.fontMetrics().elidedText(data[2], Qt.TextElideMode.ElideRight, rect.width())
             painter.drawText(rect.adjusted(0,20,0,0), Qt.AlignmentFlag.AlignVCenter, subtitle)
         else:
-            color = t["danger"] if data[1] == "expired" else t["warning"] if data[1] in ("urgent", "upcoming") else t["muted"] if data[1] == "unknown" else t["success"]
+            tone = {"expired": "danger", "urgent": "urgent", "upcoming": "warning",
+                    "normal": "success", "no_expiry": "success"}.get(data[1], "muted")
+            color = t[tone]
             pill = rect.adjusted(0,8,0,-8)
             pill.setWidth(min(rect.width(), painter.fontMetrics().horizontalAdvance(data[2]) + 20))
-            background = QColor(color); background.setAlpha(24)
+            background = QColor(color); background.setAlpha(42 if theme().mode == "dark" else 26)
             painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(background)
             painter.drawRoundedRect(pill, pill.height()/2, pill.height()/2)
             painter.setPen(QColor(color))
@@ -172,8 +181,8 @@ class RecordTable(QTableWidget):
         self.setShowGrid(False)
         self.setWordWrap(False)
         self.verticalHeader().hide()
-        self.verticalHeader().setDefaultSectionSize(72)
-        self.horizontalHeader().setFixedHeight(42)
+        self.verticalHeader().setDefaultSectionSize(58)
+        self.horizontalHeader().setFixedHeight(38)
         self.setMouseTracking(True)
         self.cellEntered.connect(self._hover)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed if compact else QSizePolicy.Policy.Expanding)
@@ -279,7 +288,7 @@ class RecordTable(QTableWidget):
         self.hover_row = -1
         for row, data in enumerate(items):
             remaining = data["remaining_days"]
-            remaining_text = "—" if remaining is None else f"逾期{-remaining}天" if remaining < 0 else "今天" if remaining == 0 else f"{remaining} 天"
+            remaining_text = "—" if remaining is None else f"逾期 {-remaining} 天" if remaining < 0 else "今天到期" if remaining == 0 else f"{remaining} 天"
             expiry = data["expiry_date"] or ("长期有效" if data["expiry_kind"] == "no_expiry" else "待确认")
             values = [data["name"], expiry, data["status_label"]] if self.compact else [data["name"], data["category_name"], expiry, data["status_label"], remaining_text, str(data["attachment_count"]), ""]
             if self.reminder:
@@ -321,7 +330,7 @@ class RecordTable(QTableWidget):
             if data["id"] == previous_id:
                 self.selectRow(row)
         if self.compact:
-            self.setFixedHeight(42 + min(len(items), 4) * 72 + 18)
+            self.setFixedHeight(self.horizontalHeader().height() + min(len(items), 4) * self.verticalHeader().defaultSectionSize() + 2)
         self.setSortingEnabled(True)
         self.verticalScrollBar().setValue(scroll)
 
@@ -350,6 +359,15 @@ class DashboardPage(Page):
             row.addLayout(group, 1)
         metrics_layout.addLayout(row)
         self.outer.addWidget(metrics)
+        self.expired_notice = QFrame()
+        self.expired_notice.setProperty("alertBanner", True)
+        banner = QHBoxLayout(self.expired_notice)
+        banner.setContentsMargins(18, 4, 6, 4)
+        self.expired_text = label()
+        banner.addWidget(self.expired_text, 1)
+        banner.addWidget(button("立即查看处理 →", lambda: self.navigate.emit(1, {"status": "expired"}), "quiet"))
+        self.outer.addWidget(self.expired_notice)
+        self.expired_notice.hide()
         self.columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self._wide_columns = None
         self._reflow_timer = QTimer(self)
@@ -386,8 +404,6 @@ class DashboardPage(Page):
         category_layout.addLayout(self.category_rows)
         self.columns.addWidget(self.categories_card, 2, Qt.AlignmentFlag.AlignTop)
         self.outer.addLayout(self.columns)
-        self.expired_notice = button("", lambda: self.navigate.emit(1, {"status": "expired"}), "quiet")
-        self.outer.addWidget(self.expired_notice)
         self.outer.addStretch()
 
     def refresh(self):
@@ -404,13 +420,12 @@ class DashboardPage(Page):
             self.empty.configure("未来 90 天暂无到期证件", "有效期情况会在你打开应用时更新。", secondary="查看全部证件")
         else:
             self.empty.configure("重要资料，从这里收好", "添加证件后，在这里查看有效期和到期状态。", )
-        self.expired_notice.setText(f"有 {expired} 条证件已过期，查看并处理 →")
+        self.expired_text.setText(f"有 {expired} 份证件已过期，请及时更新。")
         self.expired_notice.setVisible(bool(expired))
         _clear_layout(self.category_rows)
         for item in category_service.list_categories():
             category_id = item["id"]
-            # Built-in identity is stable even when the user renames a category.
-            icon_name = "categories"
+            icon_name = category_icon_name(item["name"])
             entry = CategoryEntry(item["name"], item["certificate_count"], lambda checked=False, cid=category_id: self.navigate.emit(1, {"category": cid}), icon_name)
             self.category_rows.addWidget(entry)
 
@@ -691,7 +706,8 @@ class CategoryPage(Page):
         self.icons = []; theme().changed.connect(self._recolor)
 
     def _recolor(self):
-        for icon in self.icons: icon.setPixmap(line_icon("categories",theme().colors["accent"]).pixmap(26,26))
+        for icon, item in zip(self.icons, self.categories):
+            icon.setPixmap(line_icon(category_icon_name(item["name"]), theme().colors["accent"]).pixmap(26, 26))
 
     def has_drafts(self):
         saved = {c["id"]:c["name"] for c in self.categories}
@@ -822,8 +838,12 @@ class DataPage(Page):
         el.addWidget(label("生成CSV表格，不包含电子附件。\n备份用于恢复，CSV用于查看与整理。","muted"))
         self.include_number=QCheckBox("包含完整证件编号"); el.addWidget(self.include_number)
         self.export_note=label("默认遮蔽编号，仅保留末4位。","muted"); el.addWidget(self.export_note)
-        self.export_button=button("导出 CSV",self._export); el.addWidget(self.export_button)
-        el.addWidget(button("打开导出目录",lambda:self._open_folder(get_runtime_paths().exports),"quiet"))
+        export_actions = QHBoxLayout()
+        self.export_button = button("导出 CSV", self._export)
+        export_actions.addWidget(self.export_button)
+        export_actions.addWidget(button("打开导出目录", lambda: self._open_folder(get_runtime_paths().exports), "quiet"))
+        export_actions.addStretch()
+        el.addLayout(export_actions)
         self._add_feedback(el,"export"); self.columns.addWidget(export,2)
         self.columns.setAlignment(export,Qt.AlignmentFlag.AlignTop); self.outer.addLayout(self.columns)
         self.storage_button=button("数据位置",self._toggle_storage,"quiet"); self.outer.addWidget(self.storage_button,0,Qt.AlignmentFlag.AlignLeft)

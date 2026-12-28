@@ -5,8 +5,8 @@ import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import QTemporaryFile, QDate, Qt, QUrl, Signal, QSize, QRectF
-from PySide6.QtGui import QDesktopServices, QImageReader, QPainter
+from PySide6.QtCore import QTemporaryFile, QDate, Qt, QUrl, Signal, QSize, QRectF, QPointF
+from PySide6.QtGui import QIcon, QPixmap, QDesktopServices, QImageReader, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -28,13 +28,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
     QScrollArea,
-    QTabBar, QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
 )
 
 from app.version import APP_FULL_NAME, APP_VERSION, COPYRIGHT_NOTICE
 from app.runtime import get_runtime_paths
 from app.services import account_service, attachment_service, certificate_service, category_service, template_service
-from .widgets import copy_number, choose_open_files, NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
+from .widgets import ElidedLabel, copy_number, choose_open_files, NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
 from .icons import create_app_icon, line_icon
 from .theme import theme
 from .watermark_dialog import WatermarkExportDialog, decode_image
@@ -232,18 +232,21 @@ class CertificateDialog(NativeDialog):
         self._initial_draft = None
         self.setWindowTitle("编辑证件" if certificate else "添加证件")
         self.setMinimumWidth(600)
-        self.resize(680, 720)
+        self.resize(720, 760)
+        self.pending_paths = []
+        self.uploaded_count = 0
+        self.upload_errors = []
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 22)
-        root.setSpacing(14)
+        root.setContentsMargins(22, 16, 22, 16)
+        root.setSpacing(8)
         root.addWidget(label("编辑证件" if certificate else "添加新证件", "heading"))
-        root.addWidget(label("保存后可直接添加电子附件。带 * 的项目必填。", "muted"))
+        root.addWidget(label("带 * 的项目必填。电子附件可在详情页管理。", "muted"))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         content = QWidget()
         form = QVBoxLayout(content)
         form.setContentsMargins(0, 0, 8, 0)
-        form.setSpacing(18)
+        form.setSpacing(10)
         self.categories = categories
         if not certificate:
             templates = QHBoxLayout()
@@ -259,11 +262,38 @@ class CertificateDialog(NativeDialog):
         self.form_sections = []
         for section_title in ("基本信息", "有效期与提醒", "其他信息"):
             section, section_layout = card()
+            section_layout.setContentsMargins(16, 10, 16, 12)
+            section_layout.setSpacing(6)
             section_layout.addWidget(label(section_title, "section"))
-            fields = QGridLayout(); fields.setHorizontalSpacing(16); fields.setVerticalSpacing(14)
+            fields = QGridLayout(); fields.setHorizontalSpacing(16); fields.setVerticalSpacing(6)
             fields.setColumnStretch(0, 1); fields.setColumnStretch(1, 1)
             section_layout.addLayout(fields)
             self.form_sections.append(fields); form.addWidget(section)
+        if not certificate:
+            files, layout = card()
+            layout.setContentsMargins(16, 10, 16, 12)
+            layout.setSpacing(6)
+            actions = QHBoxLayout()
+            actions.addWidget(label("附加电子文件（可选）", "section"), 1)
+            actions.addWidget(button("选择文件", self._choose_files))
+            self.remove_file = button("移除", self._remove_file, "quiet")
+            self.remove_file.setEnabled(False)
+            actions.addWidget(self.remove_file)
+            layout.addLayout(actions)
+            self.file_list = AttachmentList()
+            self.file_list.setObjectName("pendingFiles")
+            self.file_list.setFixedHeight(112)
+            self.drop_hint = label("拖放文件到这里，或点击上方「选择文件」", "muted")
+            self.drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.drop_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            QVBoxLayout(self.file_list.viewport()).addWidget(self.drop_hint)
+            self.file_list.setAccessibleName("待保存附件，拖入文件后随证件保存")
+            self.file_list.files_dropped.connect(self._queue_files)
+            self.file_list.currentRowChanged.connect(lambda row: self.remove_file.setEnabled(row >= 0))
+            layout.addWidget(self.file_list)
+            self.file_hint = label("拖入 JPG、PNG、WEBP 或 PDF，每项最多 10 MB，共 5 项。", "muted")
+            layout.addWidget(self.file_hint)
+            form.addWidget(files)
         form.addStretch()
         scroll.setWidget(content)
         content.setAutoFillBackground(False)
@@ -293,14 +323,15 @@ class CertificateDialog(NativeDialog):
         self.issue_enabled.toggled.connect(self.issue_date.setEnabled)
         issue_row = QHBoxLayout()
         issue_row.addWidget(label("填写签发日期"))
-        issue_row.addStretch()
+
         issue_row.addWidget(self.issue_enabled)
         issue_widget = QWidget()
-        issue_layout = QVBoxLayout(issue_widget)
+        issue_layout = QHBoxLayout(issue_widget)
         issue_layout.setContentsMargins(0, 0, 0, 0)
         issue_layout.setSpacing(8)
         issue_layout.addLayout(issue_row)
-        issue_layout.addWidget(self.issue_date)
+        issue_layout.addStretch()
+        issue_layout.addWidget(self.issue_date, 1)
         self.issue_date.setToolTip("开启填写签发日期后可修改；关闭时不会保存该日期")
         self.expiry_kind = SegmentChoice()
         self.expiry_kind.addItem("有截止日期", "dated")
@@ -309,7 +340,7 @@ class CertificateDialog(NativeDialog):
         self.expiry_date = QDateEdit(QDate.currentDate())
         self.expiry_date.setCalendarPopup(True)
         self.expiry_kind.currentIndexChanged.connect(self._update_expiry_controls)
-        expiry_row = QVBoxLayout()
+        expiry_row = QHBoxLayout()
         expiry_row.addWidget(self.expiry_kind)
         expiry_row.addWidget(self.expiry_date, 1)
         expiry_widget = QWidget()
@@ -332,7 +363,7 @@ class CertificateDialog(NativeDialog):
         self.remark_edit = QTextEdit()
         self.remark_edit.setMaximumHeight(96)
         def add_field(grid, row, column, title, control, span=1):
-            field = QVBoxLayout(); field.setSpacing(7)
+            field = QVBoxLayout(); field.setSpacing(3)
             caption = label(title, "fieldLabel"); caption.setBuddy(control)
             control.setAccessibleName(title)
             field.addWidget(caption); field.addWidget(control)
@@ -345,9 +376,12 @@ class CertificateDialog(NativeDialog):
         add_field(basic, 1, 0, "证件分类 *", self.category_combo)
         add_field(basic, 1, 1, "证件类型 *", self.type_edit)
         add_field(basic, 2, 0, "证件编号", self.number_edit, 2)
-        add_field(validity, 0, 0, "签发日期", issue_widget, 2)
-        add_field(validity, 1, 0, "有效期", expiry_widget, 2)
-        add_field(validity, 2, 0, "到期提醒", reminder_widget, 2)
+        validity.addWidget(issue_widget, 0, 0, 1, 2)
+        validity.addWidget(expiry_widget, 1, 0, 1, 2)
+        validity.addWidget(reminder_widget, 2, 0, 1, 2)
+        self.expiry_kind.setAccessibleName("有效期")
+        self.expiry_date.setAccessibleName("截止日期")
+        self.issue_date.setAccessibleName("签发日期")
         add_field(other, 0, 0, "签发机构", self.issuer_edit, 2)
         add_field(other, 1, 0, "备注", self.remark_edit, 2)
         for row in (issue_row, expiry_row, reminder_row):
@@ -389,6 +423,44 @@ class CertificateDialog(NativeDialog):
         self._update_expiry_controls()
         self._initial_draft = self._draft()
 
+    def _choose_files(self):
+        paths = choose_open_files(self, "选择电子文件", str(get_runtime_paths().attachments),
+                                  "支持的附件 (*.jpg *.jpeg *.png *.webp *.pdf)")
+        if paths:
+            self._queue_files(paths)
+
+    def _queue_files(self, paths):
+        problems = []
+        for raw in paths:
+            path = Path(raw)
+            if path in self.pending_paths:
+                continue
+            if len(self.pending_paths) >= 5:
+                problems.append("最多添加 5 项附件。")
+                break
+            try:
+                if path.suffix.lower() not in attachment_service.ALLOWED_EXTENSIONS or not path.is_file():
+                    raise ValueError("请选择 JPG、PNG、WEBP 或 PDF 文件。")
+                size = path.stat().st_size
+                if not 0 < size <= 10 * 1024 * 1024:
+                    raise ValueError("文件为空或超过 10 MB。")
+            except (OSError, ValueError) as exc:
+                problems.append(f"{path.name}：{exc}")
+                continue
+            self.pending_paths.append(path)
+            self.drop_hint.hide()
+            self.file_list.addItem(f"{path.name}   ·   {format_file_size(size)}")
+            self.file_list.setCurrentRow(len(self.pending_paths) - 1)
+        self.file_hint.setText("；".join(problems) or f"已选 {len(self.pending_paths)} / 5 项，保存证件时一起添加。")
+
+    def _remove_file(self):
+        row = self.file_list.currentRow()
+        if row >= 0:
+            self.pending_paths.pop(row)
+            self.file_list.takeItem(row)
+            self.drop_hint.setVisible(not self.pending_paths)
+            self.file_hint.setText(f"已选 {len(self.pending_paths)} / 5 项，可继续拖入图片或 PDF。")
+
     def _apply_template(self, index):
         template = self.template_combo.itemData(index)
         if not template:
@@ -402,7 +474,7 @@ class CertificateDialog(NativeDialog):
         self.issuer_edit.setPlaceholderText(template["issuer_placeholder"])
 
     def _draft(self):
-        return (self.name_edit.text(), self.holder_combo.currentText(), self.category_combo.currentData(), self.type_edit.text(),
+        return (tuple(self.pending_paths), self.name_edit.text(), self.holder_combo.currentText(), self.category_combo.currentData(), self.type_edit.text(),
                 self.number_edit.text(), self.issue_enabled.isChecked(), self.issue_date.date().toString("yyyy-MM-dd"),
                 self.expiry_kind.currentData(), self.expiry_date.date().toString("yyyy-MM-dd"),
                 self.reminder_enabled.isChecked(), self.remind_days.value(), self.issuer_edit.text(), self.remark_edit.toPlainText())
@@ -465,6 +537,15 @@ class CertificateDialog(NativeDialog):
                 self.field_errors[field].setText(message); self.field_errors[field].show()
             self.form_scroll.ensureWidgetVisible(field); field.setFocus()
             return
+        if self.pending_paths:
+            result, error = BusyDialog(self, "正在添加附件",
+                                       lambda: upload_files(self.saved_id, self.pending_paths)).execute()
+            if error:
+                self.upload_errors = [str(error)]
+            else:
+                added, _, failed = result
+                self.uploaded_count = len(added)
+                self.upload_errors = [f"{Path(path).name}：{reason}" for path, reason in failed]
         self._initial_draft = self._draft()
         self.accept()
 
@@ -479,6 +560,36 @@ class LocalFile:
 
     def save(self, destination):
         shutil.copyfile(self.path, destination)
+
+
+def upload_files(certificate_id, paths):
+    added, skipped, failed = [], [], []
+    for raw_path in paths:
+        path = Path(raw_path)
+        try:
+            with path.open("rb") as stream:
+                size = path.stat().st_size
+                if path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and size <= 10 * 1024 * 1024:
+                    reader = QImageReader(str(path)); reader.setAllocationLimit(64); reader.setAutoTransform(True)
+                    dimensions = reader.size()
+                    if dimensions.isValid():
+                        reader.setScaledSize(dimensions.scaled(QSize(128, 128), Qt.AspectRatioMode.KeepAspectRatio))
+                    if reader.read().isNull():
+                        raise ValueError("图片无法解码，可能已损坏或尺寸过大。")
+                stream.seek(0)
+                saved = attachment_service.save_upload(certificate_id, LocalFile(path, stream))
+                (added if saved else skipped).append(path.name)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            failed.append((str(path), str(error)))
+    return added, skipped, failed
+
+
+def format_file_size(size_bytes):
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 ** 2:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / 1024 ** 2:.1f} MB"
 
 
 class AttachmentList(QListWidget):
@@ -509,14 +620,70 @@ class ImageCanvas(QWidget):
     def __init__(self, image):
         super().__init__()
         self.image = image
+        self.zoom = 1.0
+        self.rotation = 0
+        self.offset = QPointF()
+        self.drag_start = None
         self.setMinimumSize(320, 240)
+
+    def _target_size(self):
+        size = self.image.size()
+        if self.rotation % 180:
+            size.transpose()
+        return size.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio) * self.zoom
+
+    def set_zoom(self, value):
+        self.zoom = max(0.25, min(8.0, value))
+        self.offset = QPointF()
+        self.setCursor(Qt.CursorShape.OpenHandCursor if self.zoom > 1 else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def zoom_in(self):
+        self.set_zoom(self.zoom * 1.25)
+
+    def zoom_out(self):
+        self.set_zoom(self.zoom / 1.25)
+
+    def fit_to_window(self):
+        self.set_zoom(1.0)
+
+    def rotate(self):
+        self.rotation = (self.rotation + 90) % 360
+        self.offset = QPointF()
+        self.update()
+
+    def mousePressEvent(self, event):
+        if self.zoom > 1 and event.button() == Qt.MouseButton.LeftButton:
+            self.drag_start = event.position() - self.offset
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self.drag_start is not None:
+            delta = event.position() - self.drag_start
+            size = self._target_size()
+            x = max(0, (size.width() - self.width()) / 2)
+            y = max(0, (size.height() - self.height()) / 2)
+            self.offset = QPointF(max(-x, min(x, delta.x())), max(-y, min(y, delta.y())))
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self.drag_start is not None:
+            self.drag_start = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def resizeEvent(self, event):
+        self.offset = QPointF()
+        super().resizeEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-        rect = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2, size.width(), size.height())
-        painter.drawImage(rect, self.image)
+        size = self._target_size()
+        if self.rotation % 180:
+            size.transpose()
+        painter.translate(QRectF(self.rect()).center() + self.offset)
+        painter.rotate(self.rotation)
+        painter.drawImage(QRectF(-size.width()/2, -size.height()/2, size.width(), size.height()), self.image)
         painter.end()
 
 
@@ -527,13 +694,17 @@ class CertificateDetailsDialog(NativeDialog):
         self.setWindowTitle("证件详情"); self.setMinimumSize(620,490); self.resize(800,740)
         root=QVBoxLayout(self); root.setContentsMargins(24,22,24,20); root.setSpacing(16)
         self.heading=label("","heading"); root.addWidget(self.heading)
-        self.tabs=QTabBar(); self.tabs.setExpanding(False); self.tabs.addTab("证件资料"); self.tabs.addTab("电子附件")
-        self.tabs.setAccessibleName("详情分区"); root.addWidget(self.tabs)
+        self.tabs = SegmentChoice()
+        self.tabs.addTab("证件资料")
+        self.tabs.addTab("电子附件")
+        self.tabs.setAccessibleName("详情分区"); root.addWidget(self.tabs, 0, Qt.AlignmentFlag.AlignLeft)
         self.sections=QStackedWidget(); root.addWidget(self.sections,1); self.tabs.currentChanged.connect(self.sections.setCurrentIndex)
         info=QWidget(); info_layout=QVBoxLayout(info); info_layout.setContentsMargins(0,0,0,0); info_layout.setSpacing(12)
         self.summary=FieldGrid((("holder_name","持有人"),("category","证件分类"),("type","证件类型"),("number","证件编号"),("status","有效期状态"),
                                 ("issue","签发日期"),("expiry","截止日期"),("issuer","签发机构"),("reminder","提前提醒"),("remark","备注")))
         summary_scroll=QScrollArea(); summary_scroll.setWidgetResizable(True); summary_scroll.setWidget(self.summary)
+        self.summary.setAutoFillBackground(False)
+        summary_scroll.viewport().setAutoFillBackground(False)
         info_layout.addWidget(summary_scroll,1)
         number_row = QHBoxLayout()
         self.number_button = button("显示完整编号", self._toggle_number, "quiet")
@@ -550,10 +721,14 @@ class CertificateDetailsDialog(NativeDialog):
         self.feedback=label("","notice"); self.feedback.hide(); attachment_layout.addWidget(self.feedback)
         self.retry_button=button("重试失败的附件",self._retry_upload); self.retry_button.hide(); attachment_layout.addWidget(self.retry_button)
         self.attachments=AttachmentList(); self.attachments.setMinimumHeight(90)
+        self.attachments.setIconSize(QSize(44, 44))
         self.attachments.files_dropped.connect(self._upload_paths); self.attachments.itemDoubleClicked.connect(lambda item:self._open())
         self.attachments.itemSelectionChanged.connect(self._selection_changed); attachment_layout.addWidget(self.attachments,1)
         actions=QHBoxLayout(); self.open_button=button("查看附件",self._open); self.delete_button=button("删除附件",self._delete,"danger")
         self.watermark_button = button("制作水印复印件 / A4 拼版", self._watermark)
+        for action, icon in ((self.copy_button, "copy"), (self.open_button, "eye"),
+                             (self.watermark_button, "watermark"), (self.delete_button, "trash")):
+            action.setIcon(line_icon(icon, theme().colors["danger" if icon == "trash" else "accent"]))
         actions.addWidget(self.open_button)
         actions.addWidget(self.watermark_button)
         actions.addStretch(); actions.addWidget(self.delete_button); attachment_layout.addLayout(actions)
@@ -617,7 +792,15 @@ class CertificateDetailsDialog(NativeDialog):
         scroll_position = self.attachments.verticalScrollBar().value()
         self.attachments.clear()
         for item in certificate["attachments"]:
-            row = QListWidgetItem(f"{item['original_name']}   ·   {item['size_bytes']:,} B")
+            icon = line_icon("document", theme().colors["muted"])
+            if item["media_type"].startswith("image/"):
+                try:
+                    _, data = attachment_service.read_attachment_bytes(item["id"])
+                    thumbnail = decode_image(data, self.attachments.iconSize())
+                    icon = QIcon(QPixmap.fromImage(thumbnail))
+                except (OSError, ValueError, sqlite3.Error):
+                    pass  # Keep missing or damaged attachments selectable for removal.
+            row = QListWidgetItem(icon, f"{item['original_name']}   ·   {format_file_size(item['size_bytes'])}")
             row.setData(Qt.ItemDataRole.UserRole, item["id"])
             self.attachments.addItem(row)
             if item["id"] == selected_id: self.attachments.setCurrentItem(row)
@@ -657,28 +840,7 @@ class CertificateDetailsDialog(NativeDialog):
             return
         self.retry_button.hide()
 
-        def upload():
-            added, skipped, failed = [], [], []
-            for raw_path in paths:
-                path = Path(raw_path)
-                try:
-                    with path.open("rb") as stream:
-                        size = path.stat().st_size
-                        if path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and size <= 10 * 1024 * 1024:
-                            reader = QImageReader(str(path)); reader.setAllocationLimit(64); reader.setAutoTransform(True)
-                            dimensions = reader.size()
-                            if dimensions.isValid():
-                                reader.setScaledSize(dimensions.scaled(QSize(128, 128), Qt.AspectRatioMode.KeepAspectRatio))
-                            if reader.read().isNull():
-                                raise ValueError("图片无法解码，可能已损坏或尺寸过大。")
-                        stream.seek(0)
-                        saved = attachment_service.save_upload(self.certificate_id, LocalFile(path, stream))
-                        (added if saved else skipped).append(path.name)
-                except (ValueError, OSError, sqlite3.Error) as error:
-                    failed.append((str(path), str(error)))
-            return added, skipped, failed
-
-        result, error = BusyDialog(self, "正在添加附件", upload).execute()
+        result, error = BusyDialog(self, "正在添加附件", lambda: upload_files(self.certificate_id, paths)).execute()
         self.feedback.show()
         if error:
             self.feedback.setText(f"附件未添加：{error}")
@@ -698,6 +860,9 @@ class CertificateDetailsDialog(NativeDialog):
 
     def _watermark(self):
         dialog = WatermarkExportDialog(self.images, self)
+        selected = dialog.front_combo.findData(self._selected_id())
+        if selected >= 0:
+            dialog.front_combo.setCurrentIndex(selected)
         dialog.exec()
         dialog.deleteLater()
 
@@ -735,15 +900,51 @@ class CertificateDetailsDialog(NativeDialog):
         except (ValueError, OSError, sqlite3.Error) as error:
             QMessageBox.warning(self, "无法打开", str(error))
             return
-        if attachment["media_type"].startswith("image/"):
-            while self.image_layout.count():
-                item=self.image_layout.takeAt(0)
-                if item.widget(): item.widget().deleteLater()
-            self.image_layout.addWidget(label(attachment["original_name"],"section"))
-            self.image_layout.addWidget(ImageCanvas(image),1)
-            back=button("返回附件",lambda:self.sections.setCurrentIndex(1))
-            self.image_layout.addWidget(back); self.sections.setCurrentIndex(2); back.setFocus()
+        while self.image_layout.count():
+            widget = self.image_layout.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        toolbar = QWidget()
+        tools = QHBoxLayout(toolbar)
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(4)
+        tools.addWidget(ElidedLabel(attachment["original_name"]), 1)
+        self.canvas = ImageCanvas(image)
+        for title, icon, callback in (
+            ("缩小", "zoom_out", self.canvas.zoom_out),
+            ("放大", "zoom_in", self.canvas.zoom_in),
+            ("适应窗口", None, self.canvas.fit_to_window),
+            ("旋转 90°", "rotate", self.canvas.rotate),
+        ):
+            action = button("" if icon else title, callback)
+            action.setAccessibleName(title)
+            action.setToolTip(title)
+            if icon:
+                action.setIcon(line_icon(icon, theme().colors["fg"]))
+                action.setFixedWidth(44)
+                action.setStyleSheet("padding: 8px 0;")
+            tools.addWidget(action)
+        tools.addWidget(button("制作水印复印件", self._watermark, "primary"))
+        back = button("返回附件", self._back_to_files, "quiet")
+        tools.addWidget(back)
+        self.image_layout.addWidget(toolbar)
+        self.image_layout.addWidget(self.canvas, 1)
+        self.tabs.hide()
+        self.sections.setCurrentIndex(2)
+        back.setFocus()
+
+    def _back_to_files(self):
+        self.tabs.show()
+        self.tabs.setCurrentIndex(1)
+        self.sections.setCurrentIndex(1)
+        self.attachments.setFocus()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.sections.currentIndex() == 2:
+            self._back_to_files()
+            event.accept()
             return
+        super().keyPressEvent(event)
 
     def _delete(self):
         attachment_id = self._selected_id()

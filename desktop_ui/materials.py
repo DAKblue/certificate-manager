@@ -36,11 +36,11 @@ def shell_background(mode):
     # gradient on each panel. Fixed resolution avoids resize-time filtering.
     dark = mode == "dark"
     source = QImage(640, 480, QImage.Format.Format_ARGB32_Premultiplied)
-    source.fill(QColor("#192331" if dark else "#EAF0F8"))
+    source.fill(QColor("#1C222C" if dark else "#EFF3F8"))
     painter = QPainter(source)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    colors = ("#335B8B", "#4D436E", "#276572") if dark else ("#A9CCF4", "#DDD0F2", "#B6DCE3")
-    for (x, y, radius), color in zip(((35, 95, 250), (500, 25, 260), (40, 465, 200)), colors):
+    colors = ("#293648", "#232C39") if dark else ("#DFEAF7", "#E8ECF4")
+    for (x, y, radius), color in zip(((35, 45, 440), (580, 0, 380)), colors):
         gradient = QRadialGradient(x, y, radius)
         gradient.setColorAt(0, QColor(color))
         transparent = QColor(color); transparent.setAlpha(0)
