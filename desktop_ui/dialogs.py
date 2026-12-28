@@ -1,11 +1,13 @@
 """Native dialogs for local account setup and certificate workflows."""
 
 import shutil
+import sqlite3
+import hashlib
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QDate, Qt, QUrl, Signal, QSize, QRectF
+from PySide6.QtGui import QDesktopServices, QImageReader, QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -26,32 +28,50 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QScrollArea,
+    QTabBar, QStackedWidget,
 )
 
 from app.runtime import get_runtime_paths
-from app.services import account_service, attachment_service, certificate_service
+from app.services import account_service, attachment_service, certificate_service, category_service
+from .widgets import NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
+from .icons import create_app_icon, line_icon
+from .theme import theme
 
 
-class LoginDialog(QDialog):
+class LoginDialog(NativeDialog):
     def __init__(self, *, setup=False, parent=None):
         super().__init__(parent)
         self.setup = setup
         self.username = None
         self.setWindowTitle("创建本机账户" if setup else "登录证件管家")
-        self.setMinimumWidth(390)
+        self.setFixedWidth(480)
         layout = QVBoxLayout(self)
-        heading = QLabel("创建本机账户" if setup else "欢迎回来")
-        heading.setStyleSheet("font-size: 19pt; font-weight: 700; color: #20323D;")
+        layout.setContentsMargins(36, 30, 36, 30)
+        layout.setSpacing(16)
+        top = QHBoxLayout()
+        icon = QLabel()
+        icon.setPixmap(create_app_icon().pixmap(48, 48))
+        top.addWidget(icon)
+        top.addStretch()
+        top.addWidget(ThemeSwitch())
+        layout.addLayout(top)
+        layout.addSpacing(12)
+        heading = label("创建本机账户" if setup else "欢迎回来", "heading")
         layout.addWidget(heading)
-        subtitle = QLabel("账户只用于保护本机资料，不会连接网络。" if setup else "登录以查看本机证件资料。")
+        subtitle = label("设置一个账户，开始整理你的证件。" if setup else "登录证件管家，重要资料尽在掌握。")
         subtitle.setProperty("muted", True)
         layout.addWidget(subtitle)
 
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        form.setSpacing(10)
         self.username_edit = QLineEdit()
         self.username_edit.setMaxLength(40)
+        self.username_edit.setPlaceholderText("3–40 个字符" if setup else "输入用户名")
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setPlaceholderText("至少 8 个字符" if setup else "输入密码")
         form.addRow("用户名", self.username_edit)
         form.addRow("密码", self.password_edit)
         self.confirm_edit = None
@@ -61,45 +81,103 @@ class LoginDialog(QDialog):
             form.addRow("确认密码", self.confirm_edit)
         layout.addSpacing(14)
         layout.addLayout(form)
-        layout.addSpacing(12)
-        buttons = QDialogButtonBox()
-        self.submit_button = buttons.addButton(
-            "创建账户" if setup else "登录", QDialogButtonBox.ButtonRole.AcceptRole
-        )
-        self.submit_button.setProperty("role", "primary")
-        buttons.rejected.connect(self.reject)
-        buttons.accepted.connect(self._submit)
-        layout.addWidget(buttons)
+        self._password_actions = []
+        for field in (self.password_edit, self.confirm_edit):
+            if field is None: continue
+            action = field.addAction(line_icon("eye", theme().colors["muted"]), QLineEdit.ActionPosition.TrailingPosition)
+            action.setText("显示密码"); action.setToolTip("显示密码"); action.setCheckable(True)
+            action.toggled.connect(lambda visible, f=field, a=action: self._toggle_password(f,a,visible))
+            self._password_actions.append(action)
+        theme().changed.connect(self._password_icons)
+        self.error_label = label("", "error")
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+        self.submit_button = button("创建账户并进入" if setup else "登录", self._submit, "primary")
+        self.submit_button.setDefault(True)
+        layout.addWidget(self.submit_button)
+        layout.addWidget(label("本机账户 · 数据保存在程序所在文件夹\n资料文件与备份未加密，请妥善保管。", "muted"))
         self.username_edit.setFocus()
+
+    def _password_icons(self):
+        for action in self._password_actions:
+            action.setIcon(line_icon("eye",theme().colors["muted"]))
+
+    def _toggle_password(self, field, action, visible):
+        cursor = field.cursorPosition()
+        field.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+        field.setCursorPosition(cursor)
+        action.setToolTip("隐藏密码" if visible else "显示密码")
+        action.setText("隐藏密码" if visible else "显示密码")
+
+    def _show_password(self, visible):
+        mode = QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+        self.password_edit.setEchoMode(mode)
+        if self.confirm_edit:
+            self.confirm_edit.setEchoMode(mode)
 
     def _submit(self):
         username = self.username_edit.text().strip()
         password = self.password_edit.text()
-        try:
+        self.error_label.hide()
+        if self.setup and password != self.confirm_edit.text():
+            self.error_label.setText("两次输入的密码不一致。")
+            self.error_label.show()
+            return
+
+        def authenticate():
             if self.setup:
-                if password != self.confirm_edit.text():
-                    raise ValueError("两次输入的密码不一致。")
                 account_service.create_account(username, password)
-                self.username = username
+                return username
             else:
                 account = account_service.authenticate(username, password)
                 if not account:
                     raise ValueError("用户名或密码不正确。")
-                self.username = account["username"]
-        except ValueError as error:
-            QMessageBox.warning(self, "无法继续", str(error))
+                return account["username"]
+
+        value, error = BusyDialog(self, "正在创建账户" if self.setup else "正在登录", authenticate).execute()
+        if error:
+            self.error_label.setText(error)
+            self.error_label.show()
             return
+        self.username = value
+        self.password_edit.clear()
+        if self.confirm_edit: self.confirm_edit.clear()
         self.accept()
 
 
-class CertificateDialog(QDialog):
+class CertificateDialog(NativeDialog):
     def __init__(self, categories, certificate=None, parent=None):
         super().__init__(parent)
         self.certificate = certificate
+        self._initial_draft = None
         self.setWindowTitle("编辑证件" if certificate else "添加证件")
-        self.setMinimumWidth(550)
+        self.setMinimumWidth(600)
+        self.resize(680, 720)
         root = QVBoxLayout(self)
-        form = QFormLayout()
+        root.setContentsMargins(24, 22, 24, 22)
+        root.setSpacing(14)
+        root.addWidget(label("编辑证件" if certificate else "添加新证件", "heading"))
+        root.addWidget(label("保存后可直接添加电子附件。带 * 的项目必填。", "muted"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        form = QVBoxLayout(content)
+        form.setContentsMargins(0, 0, 8, 0)
+        form.setSpacing(18)
+        self.form_sections = []
+        for section_title in ("基本信息", "有效期与提醒", "其他信息"):
+            section, section_layout = card()
+            section_layout.addWidget(label(section_title, "section"))
+            fields = QGridLayout(); fields.setHorizontalSpacing(16); fields.setVerticalSpacing(14)
+            fields.setColumnStretch(0, 1); fields.setColumnStretch(1, 1)
+            section_layout.addLayout(fields)
+            self.form_sections.append(fields); form.addWidget(section)
+        form.addStretch()
+        scroll.setWidget(content)
+        content.setAutoFillBackground(False)
+        scroll.viewport().setAutoFillBackground(False)
+        self.form_scroll = scroll
+        self.field_errors = {}
         self.name_edit = QLineEdit()
         self.name_edit.setMaxLength(120)
         self.category_combo = QComboBox()
@@ -109,54 +187,82 @@ class CertificateDialog(QDialog):
         self.type_edit.setMaxLength(80)
         self.number_edit = QLineEdit()
         self.number_edit.setMaxLength(120)
-        self.issue_enabled = QCheckBox("填写签发日期")
+        self.issue_enabled = ToggleSwitch("填写签发日期")
         self.issue_date = QDateEdit(QDate.currentDate())
         self.issue_date.setCalendarPopup(True)
         self.issue_date.setEnabled(False)
         self.issue_enabled.toggled.connect(self.issue_date.setEnabled)
         issue_row = QHBoxLayout()
+        issue_row.addWidget(label("填写签发日期"))
+        issue_row.addStretch()
         issue_row.addWidget(self.issue_enabled)
-        issue_row.addWidget(self.issue_date, 1)
         issue_widget = QWidget()
-        issue_widget.setLayout(issue_row)
-        self.expiry_kind = QComboBox()
+        issue_layout = QVBoxLayout(issue_widget)
+        issue_layout.setContentsMargins(0, 0, 0, 0)
+        issue_layout.setSpacing(8)
+        issue_layout.addLayout(issue_row)
+        issue_layout.addWidget(self.issue_date)
+        self.issue_date.setToolTip("开启填写签发日期后可修改；关闭时不会保存该日期")
+        self.expiry_kind = SegmentChoice()
         self.expiry_kind.addItem("有截止日期", "dated")
         self.expiry_kind.addItem("长期有效", "no_expiry")
         self.expiry_kind.addItem("暂不清楚", "unknown")
         self.expiry_date = QDateEdit(QDate.currentDate())
         self.expiry_date.setCalendarPopup(True)
         self.expiry_kind.currentIndexChanged.connect(self._update_expiry_controls)
-        expiry_row = QHBoxLayout()
+        expiry_row = QVBoxLayout()
         expiry_row.addWidget(self.expiry_kind)
         expiry_row.addWidget(self.expiry_date, 1)
         expiry_widget = QWidget()
         expiry_widget.setLayout(expiry_row)
         self.issuer_edit = QLineEdit()
         self.issuer_edit.setMaxLength(120)
-        self.reminder_enabled = QCheckBox("开启到期提醒")
-        self.remind_days = QSpinBox()
-        self.remind_days.setRange(1, 365)
-        self.remind_days.setSuffix(" 天前")
+        self.reminder_enabled = ToggleSwitch("开启到期提醒")
+        self.days_stepper = DaysStepper()
+        self.remind_days = self.days_stepper.spin
+        self.reminder_enabled.setChecked(True)
         self.reminder_enabled.toggled.connect(self._update_reminder_days)
         reminder_row = QHBoxLayout()
+        reminder_row.addWidget(label("到期前提醒"))
         reminder_row.addWidget(self.reminder_enabled)
-        reminder_row.addWidget(self.remind_days)
         reminder_row.addStretch(1)
+        reminder_row.addWidget(self.days_stepper)
+        reminder_row.addWidget(label("天", "muted"))
         reminder_widget = QWidget()
         reminder_widget.setLayout(reminder_row)
         self.remark_edit = QTextEdit()
         self.remark_edit.setMaximumHeight(96)
-        form.addRow("证件名称", self.name_edit)
-        form.addRow("证件分类", self.category_combo)
-        form.addRow("证件类型", self.type_edit)
-        form.addRow("证件编号", self.number_edit)
-        form.addRow("签发日期", issue_widget)
-        form.addRow("有效期", expiry_widget)
-        form.addRow("签发机构", self.issuer_edit)
-        form.addRow("提醒设置", reminder_widget)
-        form.addRow("备注", self.remark_edit)
-        root.addLayout(form)
+        def add_field(grid, row, column, title, control, span=1):
+            field = QVBoxLayout(); field.setSpacing(7)
+            caption = label(title, "fieldLabel"); caption.setBuddy(control)
+            control.setAccessibleName(title)
+            field.addWidget(caption); field.addWidget(control)
+            error = label("", "error"); error.hide(); field.addWidget(error)
+            self.field_errors[control] = error
+            grid.addLayout(field, row, column, 1, span)
+        basic, validity, other = self.form_sections
+        add_field(basic, 0, 0, "证件名称 *", self.name_edit, 2)
+        add_field(basic, 1, 0, "证件分类 *", self.category_combo)
+        add_field(basic, 1, 1, "证件类型 *", self.type_edit)
+        add_field(basic, 2, 0, "证件编号", self.number_edit, 2)
+        add_field(validity, 0, 0, "签发日期", issue_widget, 2)
+        add_field(validity, 1, 0, "有效期", expiry_widget, 2)
+        add_field(validity, 2, 0, "到期提醒", reminder_widget, 2)
+        add_field(other, 0, 0, "签发机构", self.issuer_edit, 2)
+        add_field(other, 1, 0, "备注", self.remark_edit, 2)
+        for row in (issue_row, expiry_row, reminder_row):
+            row.setContentsMargins(0, 0, 0, 0)
+        self.name_edit.setPlaceholderText("例如：机动车驾驶证")
+        self.type_edit.setPlaceholderText("例如：C1")
+        self.issue_date.setDisplayFormat("yyyy-MM-dd")
+        self.expiry_date.setDisplayFormat("yyyy-MM-dd")
+        root.addWidget(scroll, 1)
+        self.error_label = label("", "error")
+        self.error_label.hide()
+        root.addWidget(self.error_label)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存证件")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.button(QDialogButtonBox.StandardButton.Save).setProperty("role", "primary")
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
@@ -181,20 +287,40 @@ class CertificateDialog(QDialog):
             self.remind_days.setValue(certificate["remind_days"])
             self.remark_edit.setPlainText(certificate["remark"] or "")
         self._update_expiry_controls()
+        self._initial_draft = self._draft()
+
+    def _draft(self):
+        return (self.name_edit.text(), self.category_combo.currentData(), self.type_edit.text(),
+                self.number_edit.text(), self.issue_enabled.isChecked(), self.issue_date.date().toString("yyyy-MM-dd"),
+                self.expiry_kind.currentData(), self.expiry_date.date().toString("yyyy-MM-dd"),
+                self.reminder_enabled.isChecked(), self.remind_days.value(), self.issuer_edit.text(), self.remark_edit.toPlainText())
+
+    def reject(self):
+        if self._initial_draft is not None and self._draft() != self._initial_draft:
+            if not confirm(self, "放弃未保存修改？", "当前填写内容尚未保存。返回可继续编辑。", "放弃修改", True):
+                return
+        super().reject()
+
+    def closeEvent(self, event):
+        event.ignore(); self.reject()
 
     def _update_expiry_controls(self, *_):
         dated = self.expiry_kind.currentData() == "dated"
         self.expiry_date.setEnabled(dated)
+        self.expiry_date.setToolTip("有截止日期时填写；长期有效或暂不清楚时不保存此日期")
         self.reminder_enabled.setEnabled(dated)
+        self.reminder_enabled.setToolTip("仅有截止日期的证件可设置提醒" if not dated else "开启后按设置的提前天数提醒")
         self._update_reminder_days()
 
     def _update_reminder_days(self, *_):
-        self.remind_days.setEnabled(
+        self.days_stepper.setEnabled(
             self.expiry_kind.currentData() == "dated"
             and self.reminder_enabled.isChecked()
         )
 
     def _save(self):
+        for error in self.field_errors.values(): error.hide()
+        self.error_label.hide()
         expiry_kind = self.expiry_kind.currentData()
         issue_date = self.issue_date.date().toString("yyyy-MM-dd") if self.issue_enabled.isChecked() else ""
         expiry_date = self.expiry_date.date().toString("yyyy-MM-dd") if expiry_kind == "dated" else ""
@@ -215,9 +341,18 @@ class CertificateDialog(QDialog):
             self.saved_id = certificate_service.save_certificate(
                 form, self.certificate["id"] if self.certificate else None
             )
-        except (ValueError, OSError) as error:
-            QMessageBox.warning(self, "证件未保存", str(error))
+        except (ValueError, OSError, sqlite3.Error) as error:
+            message = str(error)
+            self.error_label.setText(message); self.error_label.show()
+            candidates = (("证件名称",self.name_edit),("证件类型",self.type_edit),("证件编号",self.number_edit),
+                          ("签发机构",self.issuer_edit),("备注",self.remark_edit),("类别",self.category_combo),
+                          ("签发日期",self.issue_date),("有效期",self.expiry_date),("提醒",self.remind_days))
+            field = next((control for word,control in candidates if word in message),self.name_edit)
+            if field in self.field_errors:
+                self.field_errors[field].setText(message); self.field_errors[field].show()
+            self.form_scroll.ensureWidgetVisible(field); field.setFocus()
             return
+        self._initial_draft = self._draft()
         self.accept()
 
 
@@ -233,45 +368,120 @@ class LocalFile:
         shutil.copyfile(self.path, destination)
 
 
-class CertificateDetailsDialog(QDialog):
+def _file_digest(stream):
+    digest = hashlib.sha256()
+    while chunk := stream.read(65536):
+        digest.update(chunk)
+    return digest.digest()
+
+
+class AttachmentList(QListWidget):
+    files_dropped = Signal(list)
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setAccessibleName("电子附件列表，可拖入本地文件自动添加")
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() and all(url.isLocalFile() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+
+
+class ImageCanvas(QWidget):
+    def __init__(self, image):
+        super().__init__()
+        self.image = image
+        self.setMinimumSize(320, 240)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        rect = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2, size.width(), size.height())
+        painter.drawImage(rect, self.image)
+        painter.end()
+
+
+class CertificateDetailsDialog(NativeDialog):
     def __init__(self, certificate_id, parent=None):
         super().__init__(parent)
-        self.certificate_id = certificate_id
-        self.setWindowTitle("证件详情")
-        self.setMinimumSize(620, 490)
-        root = QVBoxLayout(self)
-        self.heading = QLabel()
-        self.heading.setStyleSheet("font-size: 17pt; font-weight: 700;")
-        root.addWidget(self.heading)
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        self.summary.setProperty("muted", True)
-        root.addWidget(self.summary)
-        root.addSpacing(10)
-        attachment_header = QHBoxLayout()
-        attachment_header.addWidget(QLabel("电子附件"))
-        attachment_header.addStretch(1)
-        self.upload_button = QPushButton("选择并添加附件")
-        self.upload_button.setProperty("role", "primary")
-        self.upload_button.clicked.connect(self._upload)
-        attachment_header.addWidget(self.upload_button)
-        root.addLayout(attachment_header)
-        self.attachments = QListWidget()
-        root.addWidget(self.attachments, 1)
-        actions = QHBoxLayout()
-        self.open_button = QPushButton("打开附件")
-        self.delete_button = QPushButton("删除附件")
-        self.delete_button.setProperty("role", "danger")
-        close_button = QPushButton("关闭")
-        self.open_button.clicked.connect(self._open)
-        self.delete_button.clicked.connect(self._delete)
-        close_button.clicked.connect(self.accept)
-        actions.addWidget(self.open_button)
-        actions.addWidget(self.delete_button)
-        actions.addStretch(1)
-        actions.addWidget(close_button)
-        root.addLayout(actions)
+        self.certificate_id=certificate_id; self.number_visible=False; self.pending_upload=None
+        self.setWindowTitle("证件详情"); self.setMinimumSize(620,490); self.resize(800,740)
+        root=QVBoxLayout(self); root.setContentsMargins(24,22,24,20); root.setSpacing(16)
+        self.heading=label("","heading"); root.addWidget(self.heading)
+        self.tabs=QTabBar(); self.tabs.setExpanding(False); self.tabs.addTab("证件资料"); self.tabs.addTab("电子附件")
+        self.tabs.setAccessibleName("详情分区"); root.addWidget(self.tabs)
+        self.sections=QStackedWidget(); root.addWidget(self.sections,1); self.tabs.currentChanged.connect(self.sections.setCurrentIndex)
+        info=QWidget(); info_layout=QVBoxLayout(info); info_layout.setContentsMargins(0,0,0,0); info_layout.setSpacing(12)
+        self.summary=FieldGrid((("category","证件分类"),("type","证件类型"),("number","证件编号"),("status","有效期状态"),
+                                ("issue","签发日期"),("expiry","截止日期"),("issuer","签发机构"),("reminder","提前提醒"),("remark","备注")))
+        summary_scroll=QScrollArea(); summary_scroll.setWidgetResizable(True); summary_scroll.setWidget(self.summary)
+        info_layout.addWidget(summary_scroll,1)
+        self.number_button=button("显示完整编号",self._toggle_number,"quiet"); info_layout.addWidget(self.number_button,0,Qt.AlignmentFlag.AlignLeft)
+        self.sections.addWidget(info)
+        attachments_page=QWidget(); attachment_layout=QVBoxLayout(attachments_page); attachment_layout.setContentsMargins(0,0,0,0); attachment_layout.setSpacing(12)
+        attachment_header=QHBoxLayout(); attachment_header.addWidget(label("电子附件","section")); attachment_header.addStretch()
+        self.upload_button=button("＋ 添加附件",self._upload,"primary"); attachment_header.addWidget(self.upload_button); attachment_layout.addLayout(attachment_header)
+        attachment_layout.addWidget(label("选择或拖入即添加。支持图片、PDF；每项10 MB以内，最多5个。","muted"))
+        self.feedback=label("","notice"); self.feedback.hide(); attachment_layout.addWidget(self.feedback)
+        self.retry_button=button("重试失败的附件",self._retry_upload); self.retry_button.hide(); attachment_layout.addWidget(self.retry_button)
+        self.attachments=AttachmentList(); self.attachments.setMinimumHeight(90)
+        self.attachments.files_dropped.connect(self._upload_paths); self.attachments.itemDoubleClicked.connect(lambda item:self._open())
+        self.attachments.itemSelectionChanged.connect(self._selection_changed); attachment_layout.addWidget(self.attachments,1)
+        actions=QHBoxLayout(); self.open_button=button("查看附件",self._open); self.delete_button=button("删除附件",self._delete,"danger")
+        actions.addWidget(self.open_button); actions.addStretch(); actions.addWidget(self.delete_button); attachment_layout.addLayout(actions)
+        self.sections.addWidget(attachments_page)
+        self.image_page=QWidget(); self.image_layout=QVBoxLayout(self.image_page); self.image_layout.setContentsMargins(0,0,0,0)
+        self.sections.addWidget(self.image_page)
+        footer=QHBoxLayout()
+        delete=button("删除证件",self._delete_record,"danger"); footer.addWidget(delete); footer.addStretch()
+        footer.addWidget(button("返回",self.accept)); footer.addWidget(button("编辑证件",self._edit_record,"primary")); root.addLayout(footer)
         self.refresh()
+
+    def _selection_changed(self):
+        selected = self._selected_id() is not None
+        self.open_button.setEnabled(selected)
+        self.delete_button.setEnabled(selected)
+
+    def _toggle_number(self):
+        self.number_visible = not self.number_visible
+        self.number_button.setText("隐藏完整编号" if self.number_visible else "显示完整编号")
+        self.refresh()
+
+    def _edit_record(self):
+        certificate = certificate_service.get_certificate(self.certificate_id)
+        if not certificate:
+            self.reject()
+            return
+        dialog = CertificateDialog(category_service.list_categories(), certificate, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh()
+
+    def _delete_record(self):
+        current=certificate_service.get_certificate(self.certificate_id)
+        if not current: return
+        if not confirm(self, "删除证件", f"删除“{current['name']}”及其{len(current['attachments'])}个附件？此操作无法直接撤销。", "删除证件", True):
+            return
+        try:
+            cleanup_failed = certificate_service.delete_certificate(self.certificate_id)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "未能删除", str(error))
+            return
+        if cleanup_failed:
+            QMessageBox.warning(self, "记录已删除", "部分附件文件未能清理，请检查目录权限。")
+        self.accept()
 
     def refresh(self):
         certificate = certificate_service.get_certificate(self.certificate_id)
@@ -282,38 +492,117 @@ class CertificateDetailsDialog(QDialog):
             return
         expiry = certificate["expiry_date"] or certificate["status_label"]
         self.heading.setText(certificate["name"])
-        self.summary.setText(
-            f"分类：{certificate['category_name']}　　类型：{certificate['certificate_type']}\n"
-            f"编号：{certificate['masked_number']}　　有效期：{expiry}\n"
-            f"签发机构：{certificate['issuer'] or '未填写'}　　备注：{certificate['remark'] or '无'}"
-        )
+        self.summary.set_values({
+            "category": certificate["category_name"], "type": certificate["certificate_type"],
+            "number": (certificate["number"] or "未填写") if self.number_visible else certificate["masked_number"] or "未填写",
+            "status": certificate["status_label"], "issue": certificate["issue_date"], "expiry": expiry,
+            "issuer": certificate["issuer"],
+            "reminder": f"提前 {certificate['remind_days']} 天" if certificate["reminder_enabled"] and certificate["expiry_kind"] == "dated" else "未开启",
+            "remark": certificate["remark"] or "无",
+        })
+        self.number_button.setVisible(bool(certificate["number"]))
+        selected_id = self._selected_id()
+        scroll_position = self.attachments.verticalScrollBar().value()
         self.attachments.clear()
         for item in certificate["attachments"]:
             row = QListWidgetItem(f"{item['original_name']}   ·   {item['size_bytes']:,} B")
             row.setData(Qt.ItemDataRole.UserRole, item["id"])
             self.attachments.addItem(row)
+            if item["id"] == selected_id: self.attachments.setCurrentItem(row)
+        self.attachments.verticalScrollBar().setValue(scroll_position)
+        self.tabs.setTabText(1, f"电子附件 · {len(certificate['attachments'])}")
+        self.upload_button.setEnabled(len(certificate["attachments"]) < 5)
+        if not certificate["attachments"]:
+            empty = QListWidgetItem("暂无电子附件 · 点击右上方按钮，选完文件即可添加")
+            empty.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.attachments.addItem(empty)
+        self._selection_changed()
 
     def _selected_id(self):
         item = self.attachments.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
     def _upload(self):
-        path, _ = QFileDialog.getOpenFileName(
+        paths, _ = QFileDialog.getOpenFileNames(
             self,
             "选择并添加附件",
             str(get_runtime_paths().attachments),
             "支持的附件 (*.jpg *.jpeg *.png *.webp *.pdf)",
         )
-        if not path:
+        if not paths:
             return
-        try:
-            with Path(path).open("rb") as stream:
-                attachment_service.save_upload(self.certificate_id, LocalFile(path, stream))
-        except (ValueError, OSError) as error:
-            QMessageBox.warning(self, "附件未添加", str(error))
+        self._upload_paths(paths)
+
+    def _upload_paths(self, paths):
+        self.pending_upload = list(dict.fromkeys(paths))
+        self._retry_upload()
+
+    def _retry_upload(self):
+        paths = self.pending_upload
+        if not paths:
             return
+        self.retry_button.hide()
+
+        def upload():
+            added, skipped, failed = [], [], []
+            for raw_path in paths:
+                path = Path(raw_path)
+                try:
+                    with path.open("rb") as stream:
+                        current = certificate_service.get_certificate(self.certificate_id)
+                        if not current:
+                            raise ValueError("证件记录不存在。")
+                        size = path.stat().st_size
+                        duplicate = False
+                        if size <= 10 * 1024 * 1024:
+                            for item in current["attachments"]:
+                                if item["original_name"] == path.name and item["size_bytes"] == size:
+                                    stored = attachment_service.get_attachment(item["id"])
+                                    root = get_runtime_paths().attachments.resolve()
+                                    if not stored:
+                                        continue
+                                    candidate = (root / stored["relative_path"]).resolve()
+                                    if candidate.is_relative_to(root) and candidate.is_file():
+                                        stream.seek(0)
+                                        source_hash = _file_digest(stream)
+                                        with candidate.open("rb") as existing:
+                                            duplicate = source_hash == _file_digest(existing)
+                                        if duplicate:
+                                            break
+                        if duplicate:
+                            skipped.append(path.name)
+                            continue
+                        if path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and size <= 10 * 1024 * 1024:
+                            reader = QImageReader(str(path)); reader.setAllocationLimit(64); reader.setAutoTransform(True)
+                            dimensions = reader.size()
+                            if dimensions.isValid():
+                                reader.setScaledSize(dimensions.scaled(QSize(128, 128), Qt.AspectRatioMode.KeepAspectRatio))
+                            if reader.read().isNull():
+                                raise ValueError("图片无法解码，可能已损坏或尺寸过大。")
+                        stream.seek(0)
+                        attachment_service.save_upload(self.certificate_id, LocalFile(path, stream))
+                        added.append(path.name)
+                except (ValueError, OSError, sqlite3.Error) as error:
+                    failed.append((str(path), str(error)))
+            return added, skipped, failed
+
+        result, error = BusyDialog(self, "正在添加附件", upload).execute()
+        self.feedback.show()
+        if error:
+            self.feedback.setText(f"附件未添加：{error}")
+            self.retry_button.show()
+            return
+        added, skipped, failed = result
+        self.pending_upload = [path for path, error in failed]
         self.refresh()
-        QMessageBox.information(self, "附件已添加", f"已添加：{Path(path).name}")
+        messages = []
+        if added:
+            messages.append(f"已添加 {len(added)} 个附件。")
+        if skipped:
+            messages.append(f"{len(skipped)} 个相同附件已存在，未重复添加。")
+        messages.extend(f"{Path(path).name}：{error}" for path, error in failed)
+        self.feedback.setText("\n".join(messages))
+        self.retry_button.setVisible(bool(failed))
 
     def _open(self):
         attachment_id = self._selected_id()
@@ -321,24 +610,51 @@ class CertificateDetailsDialog(QDialog):
             QMessageBox.information(self, "选择附件", "请先选择一项附件。")
             return
         attachment = attachment_service.get_attachment(attachment_id)
+        if not attachment:
+            QMessageBox.warning(self, "无法打开", "附件记录已不存在。")
+            self.refresh()
+            return
         root = get_runtime_paths().attachments.resolve()
         path = (root / attachment["relative_path"]).resolve()
         if not path.is_relative_to(root) or not path.is_file():
             QMessageBox.warning(self, "无法打开", "附件文件不存在或路径无效。")
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        if attachment["media_type"].startswith("image/"):
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            reader.setAllocationLimit(64)
+            size = reader.size()
+            if size.isValid():
+                reader.setScaledSize(size.scaled(QSize(1600, 1200), Qt.AspectRatioMode.KeepAspectRatio))
+            image = reader.read()
+            if image.isNull():
+                QMessageBox.warning(self, "无法预览", "图片无法解码，可能已损坏或尺寸过大。")
+                return
+            while self.image_layout.count():
+                item=self.image_layout.takeAt(0)
+                if item.widget(): item.widget().deleteLater()
+            self.image_layout.addWidget(label(attachment["original_name"],"section"))
+            self.image_layout.addWidget(ImageCanvas(image),1)
+            back=button("返回附件",lambda:self.sections.setCurrentIndex(1))
+            self.image_layout.addWidget(back); self.sections.setCurrentIndex(2); back.setFocus()
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            QMessageBox.warning(self, "无法打开", "系统未能打开文件，请检查是否已安装对应文件查看器。")
 
     def _delete(self):
         attachment_id = self._selected_id()
         if attachment_id is None:
             QMessageBox.information(self, "选择附件", "请先选择一项附件。")
             return
-        result = QMessageBox.question(self, "删除附件", "确定删除所选附件吗？")
-        if result != QMessageBox.StandardButton.Yes:
+        current=attachment_service.get_attachment(attachment_id)
+        if not current: self.refresh(); return
+        if not confirm(self, "删除附件", f"删除“{current['original_name']}”？证件资料会保留。", "删除附件", True):
             return
         try:
-            attachment_service.delete_attachment(attachment_id)
-        except ValueError as error:
+            _, cleanup_failed = attachment_service.delete_attachment(attachment_id)
+        except (ValueError, OSError, sqlite3.Error) as error:
             QMessageBox.warning(self, "附件未删除", str(error))
             return
         self.refresh()
+        self.feedback.setText("附件记录已删除，部分文件清理失败，请检查目录权限。" if cleanup_failed else "附件已删除。")
+        self.feedback.show()

@@ -40,13 +40,14 @@ def create_backup(label="backup"):
             "schema_version": config.SCHEMA_VERSION,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(temp / "complete.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.write(database_snapshot, "app.db")
             archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
             if attachment_dir.exists():
                 for file_path in attachment_dir.rglob("*"):
                     if file_path.is_file():
                         archive.write(file_path, "attachments/" + file_path.relative_to(attachment_dir).as_posix())
+        os.replace(temp / "complete.zip", output)
     return output
 
 
@@ -214,16 +215,19 @@ def restore_backup(uploaded_file):
             else:
                 attachment_dir.mkdir(parents=True, exist_ok=True)
             installed_attachments = True
-        except Exception:
-            if installed_attachments and attachment_dir.exists():
-                shutil.rmtree(attachment_dir, ignore_errors=True)
-            if moved_attachments and old_attachments.exists():
-                os.replace(old_attachments, attachment_dir)
-            if installed_db and database.exists():
-                database.unlink()
-            if moved_db and old_db.exists():
-                os.replace(old_db, database)
-            raise
+        except Exception as install_error:
+            try:
+                if installed_attachments and attachment_dir.exists():
+                    shutil.rmtree(attachment_dir)
+                if moved_attachments and old_attachments.exists():
+                    os.replace(old_attachments, attachment_dir)
+                if installed_db and database.exists():
+                    database.unlink()
+                if moved_db and old_db.exists():
+                    os.replace(old_db, database)
+            except Exception as rollback_error:
+                raise RuntimeError(f"恢复失败，回退未完成。请保留程序目录并检查资料。操作前备份：{current_backup}。详细信息：{rollback_error}") from install_error
+            raise RuntimeError(f"恢复失败，已回退原资料。操作前备份：{current_backup}。详细信息：{install_error}") from install_error
 
         if old_db.exists():
             try:

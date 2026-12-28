@@ -3,17 +3,18 @@
 import logging
 import sys
 
-from PySide6.QtCore import QLockFile
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QLockFile, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.db import initialize_database
 from app.runtime import application_directory, configure_runtime
 from app.services.account_service import account_exists
 from .dialogs import LoginDialog
-from .theme import APP_STYLE
+from .theme import ThemeManager
 from .icons import create_app_icon
+from .fonts import load_application_font
 from .window import MainWindow
+from .diagnostics import Diagnostics
 
 
 def _initialize_data():
@@ -26,22 +27,19 @@ def _initialize_data():
             "无法启动证件管家",
             f"程序目录中已有实例运行，或目录无法写入：\n{root}\n请检查目录权限后重试。",
         )
-        return None, None
+        return None, None, None
 
+    diagnostics = None
     try:
         paths = configure_runtime(root)
-        logging.basicConfig(
-            filename=paths.logs / "application.log",
-            level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(message)s",
-            encoding="utf-8",
-            force=True,
-        )
+        diagnostics = Diagnostics(paths.logs)
         logging.info("Desktop app started; data root: %s", paths.root)
         initialize_database(database_path=paths.database)
     except Exception as error:
         if logging.getLogger().handlers:
             logging.exception("Desktop app initialization failed")
+        if diagnostics:
+            diagnostics.close(clean=False)
         lock.unlock()
         if isinstance(error, OSError):
             raise RuntimeError(
@@ -49,20 +47,34 @@ def _initialize_data():
                 f"请检查该目录的写入权限。\n详细信息：{error}"
             ) from error
         raise
-    return paths, lock
+    return paths, lock, diagnostics
 
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("证件管家")
     app.setOrganizationName("CertificateManager")
-    app.setStyle("Fusion")
-    app.setFont(QFont("Microsoft YaHei UI", 10))
-    app.setStyleSheet(APP_STYLE)
-    app.setWindowIcon(create_app_icon())
+    error_notice_pending = False
+    def report_callback_error(error_type, value, traceback):
+        nonlocal error_notice_pending
+        logging.error("Unhandled UI callback", exc_info=(error_type, value, traceback))
+        if error_notice_pending:
+            return
+        error_notice_pending = True
+        def show_notice():
+            nonlocal error_notice_pending
+            try:
+                QMessageBox.warning(app.activeWindow(), "操作未完成",
+                    "操作出现异常，详细信息已记录到程序文件夹中的 logs/application.log。")
+            finally:
+                error_notice_pending = False
+        # Never start a nested modal event loop inside paint/resize callbacks.
+        QTimer.singleShot(0, show_notice)
+
+    sys.excepthook = report_callback_error
 
     try:
-        _paths, lock = _initialize_data()
+        _paths, lock, diagnostics = _initialize_data()
     except Exception as error:
         logging.exception("Application startup failed")
         QMessageBox.critical(None, "启动失败", f"证件管家未能启动：\n{error}")
@@ -70,12 +82,18 @@ def main():
     if lock is None:
         return 0
 
+    clean_exit = False
     try:
+        app.setStyle("Fusion")
+        load_application_font(app)
+        app.setWindowIcon(create_app_icon())
+        ThemeManager(app)
         while True:
             first_run = not account_exists()
             auth = LoginDialog(setup=first_run)
             if auth.exec() != auth.DialogCode.Accepted:
                 break
+            auth.deleteLater()
             window = MainWindow(auth.username)
             window.show()
             result = app.exec()
@@ -83,10 +101,12 @@ def main():
             window.deleteLater()
             if result != MainWindow.RELAUNCH_FOR_LOGIN:
                 break
+        clean_exit = True
     except Exception as error:
         logging.exception("Unhandled desktop application failure")
         QMessageBox.critical(None, "程序错误", f"程序遇到错误并即将退出：\n{error}")
         return 1
     finally:
+        diagnostics.close(clean=clean_exit)
         lock.unlock()
     return 0

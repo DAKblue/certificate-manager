@@ -85,11 +85,22 @@ def clear_personal_data():
         connection.execute("DELETE FROM categories WHERE is_builtin = 0")
 
     paths = get_runtime_paths()
+    failed = []
     for data_directory in (paths.attachments, paths.exports):
-        data_directory.mkdir(parents=True, exist_ok=True)
-        for item in data_directory.iterdir():
-            if item.is_file():
-                item.unlink()
-            elif item.is_dir():
-                shutil.rmtree(item)
+        try:
+            data_directory.mkdir(parents=True, exist_ok=True)
+            children = list(data_directory.iterdir())
+        except OSError:
+            failed.append(data_directory.name)
+            continue
+        for item in children:
+            try:
+                if item.is_symlink() or item.is_file():
+                    item.unlink()
+                elif item.is_dir():
+                    shutil.rmtree(item)
+            except OSError:
+                failed.append(item.name)
+    if failed:
+        raise RuntimeError(f"记录已清空，但有{len(failed)}项文件未清理。请检查附件和导出目录权限。操作前备份：{before_clear}")
     return before_clear

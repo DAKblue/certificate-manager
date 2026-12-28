@@ -35,3 +35,5 @@ secret.key
 *.zip
 Thumbs.db
 .DS_Store
+ui-preferences.json
+ui-preferences.json.tmp

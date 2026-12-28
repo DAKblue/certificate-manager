@@ -1,648 +1,889 @@
-"""Content pages for dashboard, certificates, categories and data tools."""
-
+"""Native pages backed by the existing local services."""
 import shutil
+import sqlite3
 from pathlib import Path
-
-from PySide6.QtCore import QObject, QRunnable, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QFileDialog,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QInputDialog,
-    QLabel,
-    QLineEdit,
-    QListWidget,
-    QMessageBox,
-    QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
-    QVBoxLayout,
-    QWidget,
-    QHeaderView,
-    QAbstractItemView,
-)
-
+from PySide6.QtCore import Qt, QUrl, Signal, QSize, QTimer, QRectF, QEvent, QSignalBlocker
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QFont, QPainterPath, QPen
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLineEdit,
+    QComboBox, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QMessageBox, QDialog, QCheckBox, QListWidget, QFileDialog, QMenu, QStyledItemDelegate,
+    QStyle, QStyleOptionViewItem, QSizePolicy, QBoxLayout, QFrame, QListWidgetItem)
 from app.runtime import get_runtime_paths
-from app.services import backup_service, category_service, certificate_service, data_service
-from .dialogs import CertificateDetailsDialog, CertificateDialog
+from app.services import certificate_service, category_service, backup_service, data_service
+from .dialogs import CertificateDialog, CertificateDetailsDialog
+from .widgets import (label, button, card, NativeDialog, BusyDialog, confirm,
+                      EmptyState, CategoryEntry, FilterBar, ElidedLabel, RoundedMenu)
+from .theme import theme
+from .icons import line_icon
 
 
-def _label(text, *, muted=False):
-    label = QLabel(text)
-    if muted:
-        label.setProperty("muted", True)
-    return label
-
-
-def _card_layout(parent=None):
-    card = QFrame(parent)
-    card.setProperty("card", True)
-    layout = QVBoxLayout(card)
-    layout.setContentsMargins(20, 18, 20, 20)
-    layout.setSpacing(13)
-    return card, layout
-
-
-def _heading(layout, eyebrow, title, subtitle=""):
-    tag = _label(eyebrow.upper())
-    tag.setProperty("eyebrow", True)
-    title_label = _label(title)
-    title_label.setStyleSheet("font-size: 20pt; font-weight: 700; color: #1F303A;")
-    layout.addWidget(tag)
-    layout.addWidget(title_label)
-    if subtitle:
-        layout.addWidget(_label(subtitle, muted=True))
-
-
-def _button(text, role=None):
-    button = QPushButton(text)
-    if role:
-        button.setProperty("role", role)
-    return button
-
-
-class _WorkerSignals(QObject):
-    succeeded = Signal(object)
-    failed = Signal(str)
-    finished = Signal()
-
-
-class _Worker(QRunnable):
-    def __init__(self, function):
-        super().__init__()
-        self.function = function
-        self.signals = _WorkerSignals()
-
-    @Slot()
-    def run(self):
-        try:
-            self.signals.succeeded.emit(self.function())
-        except Exception as error:  # surfaced in the window rather than lost in a worker
-            self.signals.failed.emit(str(error) or error.__class__.__name__)
-        finally:
-            self.signals.finished.emit()
+def _clear_layout(layout):
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget():
+            item.widget().hide()
+            item.widget().deleteLater()
+        elif item.layout():
+            _clear_layout(item.layout())
 
 
 class Page(QWidget):
+    navigate = Signal(int, object)
+
+    def __init__(self, title, subtitle, parent=None):
+        super().__init__(parent)
+        self.outer = QVBoxLayout(self)
+        self.outer.setContentsMargins(0, 0, 0, 0)
+        self.outer.setSpacing(20)
+        self.header = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(6)
+        titles.addWidget(label(title, "heading"))
+        titles.addWidget(label(subtitle, "muted"))
+        self.header.addLayout(titles, 1)
+        self.outer.addLayout(self.header)
+
     def refresh(self):
         pass
+
+    def open_record(self, record_id, attachments=False):
+        if certificate_service.get_certificate(record_id):
+            dialog = CertificateDetailsDialog(record_id, self)
+            if attachments: dialog.tabs.setCurrentIndex(1)
+            dialog.exec()
+            self.refresh()
+
+    def add_record(self, checked=False, category_id=None):
+        categories = category_service.list_categories()
+        if not categories:
+            QMessageBox.information(self, "先添加分类", "请先在证件分类中添加一个类别。")
+            self.navigate.emit(3, None)
+            return
+        dialog = CertificateDialog(categories, parent=self)
+        if category_id is not None:
+            dialog.category_combo.setCurrentIndex(max(0, dialog.category_combo.findData(category_id)))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.open_record(dialog.saved_id, attachments=True)
+            self.refresh()
+            if isinstance(self, CertificatePage):
+                self.table.focus_record(dialog.saved_id)
+            else:
+                self.navigate.emit(1, {"record_id": dialog.saved_id})
+
+
+class RecordDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        data = index.data(Qt.ItemDataRole.UserRole + 1)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        t = theme().colors
+        table = self.parent()
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = table.hover_row == index.row()
+        painter.setClipRect(option.rect)
+        # Every cell clips the same row-wide shape; custom status painting never
+        # delegates a second background to the platform style.
+        whole_row = QRectF(-table.horizontalOffset(), option.rect.y()+3,
+                          table.horizontalHeader().length(), option.rect.height()-6)
+        if selected or hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(t["selected"] if selected else t["well"]))
+            painter.drawRoundedRect(whole_row, 10, 10)
+        if selected and table.hasFocus():
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            edge = QColor(t["accent"]); edge.setAlpha(125)
+            painter.setPen(QPen(edge, 1))
+            painter.drawRoundedRect(whole_row.adjusted(.5,.5,-.5,-.5), 10, 10)
+        painter.setFont(option.font)
+        rect = option.rect.adjusted(12, 8, -10, -8)
+        if not data:
+            painter.setPen(QColor(t["fg"]))
+            text = painter.fontMetrics().elidedText(str(index.data() or ""), Qt.TextElideMode.ElideRight, rect.width())
+            painter.drawText(rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+            painter.restore()
+            return
+        if data[0] == "title":
+            font = QFont(option.font)
+            font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+            painter.setPen(QColor(t["fg"]))
+            name = painter.fontMetrics().elidedText(data[1], Qt.TextElideMode.ElideRight, rect.width())
+            painter.drawText(rect.adjusted(0,0,0,-16), Qt.AlignmentFlag.AlignVCenter, name)
+            font.setWeight(QFont.Weight.Normal); font.setPixelSize(16)
+            painter.setFont(font); painter.setPen(QColor(t["muted"]))
+            subtitle = painter.fontMetrics().elidedText(data[2], Qt.TextElideMode.ElideRight, rect.width())
+            painter.drawText(rect.adjusted(0,20,0,0), Qt.AlignmentFlag.AlignVCenter, subtitle)
+        else:
+            color = t["danger"] if data[1] == "expired" else t["warning"] if data[1] in ("urgent", "upcoming") else t["muted"] if data[1] == "unknown" else t["success"]
+            pill = rect.adjusted(0,8,0,-8)
+            pill.setWidth(min(rect.width(), painter.fontMetrics().horizontalAdvance(data[2]) + 20))
+            background = QColor(color); background.setAlpha(24)
+            painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(background)
+            painter.drawRoundedRect(pill, pill.height()/2, pill.height()/2)
+            painter.setPen(QColor(color))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, data[2])
+        painter.restore()
+
+
+class RecordTable(QTableWidget):
+    record_opened = Signal(int)
+    record_edited = Signal(int)
+    record_deleted = Signal(int)
+
+    def __init__(self, compact=False, reminder=False):
+        self.compact = compact
+        self.reminder = reminder
+        headers = ["证件", "有效期", "状态"] if compact else ["证件名称 / 编号", "分类", "有效期", "状态", "距到期", "附件", "操作"]
+        if reminder:
+            headers = ["证件名称 / 类型", "分类", "截止日期", "距到期", "提前提醒"]
+        super().__init__(0, len(headers))
+        self.hover_row = -1
+        self.setHorizontalHeaderLabels(headers)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setShowGrid(False)
+        self.setWordWrap(False)
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(72)
+        self.horizontalHeader().setFixedHeight(42)
+        self.setMouseTracking(True)
+        self.cellEntered.connect(self._hover)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed if compact else QSizePolicy.Policy.Expanding)
+        self.setMinimumHeight(180 if not compact else 0)
+        self.setAccessibleName("证件清单，单击选择，双击或回车查看详情")
+        self.setItemDelegate(RecordDelegate(self))
+        self.horizontalHeader().setMinimumSectionSize(62)
+        self.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        if compact:
+            self.setColumnWidth(1, 116); self.setColumnWidth(2, 112)
+        elif reminder:
+            for column, width in ((1, 144), (2, 126), (3, 104), (4, 100)):
+                self.setColumnWidth(column, width)
+        else:
+            for column, width in enumerate((0, 148, 138, 108, 104, 68, 64)):
+                if column:
+                    self.setColumnWidth(column, width)
+        self.cellDoubleClicked.connect(self._open)
+        theme().changed.connect(self._theme_changed)
+
+    def _hover(self, row, column):
+        if self.hover_row != row:
+            self.hover_row = row
+            self.viewport().update()
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.Leave:
+            self.hover_row = -1
+            self.viewport().update()
+        return super().viewportEvent(event)
+
+    def focus_record(self, record_id):
+        for row in range(self.rowCount()):
+            item = self.item(row, 0)
+            if item.data(Qt.ItemDataRole.UserRole) == record_id:
+                self.selectRow(row)
+                self.scrollToItem(item)
+                break
+
+    def _theme_changed(self):
+        self.viewport().update()
+        if not self.compact and not self.reminder:
+            for row in range(self.rowCount()):
+                holder = self.cellWidget(row, 6)
+                if holder and holder.layout().count():
+                    holder.layout().itemAt(0).widget().setIcon(line_icon("more", theme().colors["muted"]))
+
+    def _open(self, row, column=0):
+        if not self.compact and not self.reminder and column == 6:
+            return
+        item = self.item(row, 0)
+        if item:
+            self.record_opened.emit(item.data(Qt.ItemDataRole.UserRole))
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space) and self.currentRow() >= 0:
+            self._open(self.currentRow())
+        else:
+            super().keyPressEvent(event)
+
+    def populate(self, items):
+        previous = self.item(self.currentRow(), 0) if self.currentRow() >= 0 and self.selectedItems() else None
+        previous_id = previous.data(Qt.ItemDataRole.UserRole) if previous else None
+        scroll = self.verticalScrollBar().value()
+        self.clearContents()
+        self.setRowCount(len(items))
+        self.clearSelection()
+        self.setCurrentCell(-1, -1)
+        self.hover_row = -1
+        for row, data in enumerate(items):
+            remaining = data["remaining_days"]
+            remaining_text = "—" if remaining is None else f"逾期{-remaining}天" if remaining < 0 else "今天" if remaining == 0 else f"{remaining} 天"
+            expiry = data["expiry_date"] or ("长期有效" if data["expiry_kind"] == "no_expiry" else "待确认")
+            values = [data["name"], expiry, data["status_label"]] if self.compact else [data["name"], data["category_name"], expiry, data["status_label"], remaining_text, str(data["attachment_count"]), ""]
+            if self.reminder:
+                values = [data["name"], data["category_name"], expiry, remaining_text, f"{data['remind_days']} 天"]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, data["id"])
+                    subtitle = data["certificate_type"] if self.reminder else data["masked_number"] or data["certificate_type"] or "未填写编号"
+                    item.setData(Qt.ItemDataRole.UserRole + 1, ("title", data["name"], subtitle))
+                if not self.reminder and column == (2 if self.compact else 3):
+                    item.setData(Qt.ItemDataRole.UserRole + 1, ("status", data["status"], data["status_label"]))
+                self.setItem(row, column, item)
+            if not self.compact and not self.reminder:
+                holder = QWidget(); actions = QHBoxLayout(holder)
+                holder.setStyleSheet("background: transparent;")
+                actions.setContentsMargins(4, 0, 4, 0)
+                trigger = button("", role="rowMenu"); trigger.setFixedSize(40, 40)
+                trigger.setIcon(line_icon("more", theme().colors["muted"])); trigger.setIconSize(QSize(18, 18))
+                trigger.setAccessibleName(f"{data['name']}的更多操作")
+                menu = RoundedMenu(trigger)
+                record_id = data["id"]
+                menu.addAction("查看详情", lambda checked=False, rid=record_id: self.record_opened.emit(rid))
+                menu.addAction("编辑证件", lambda checked=False, rid=record_id: self.record_edited.emit(rid))
+                menu.addSeparator()
+                menu.addAction("删除证件", lambda checked=False, rid=record_id: self.record_deleted.emit(rid))
+                trigger.clicked.connect(lambda checked=False, m=menu, b=trigger: m.exec(b.mapToGlobal(b.rect().bottomLeft())))
+                actions.addWidget(trigger, 0, Qt.AlignmentFlag.AlignCenter)
+                self.setCellWidget(row, 6, holder)
+            if data["id"] == previous_id:
+                self.selectRow(row)
+        if self.compact:
+            self.setFixedHeight(42 + min(len(items), 4) * 72 + 18)
+        self.verticalScrollBar().setValue(scroll)
 
 
 class DashboardPage(Page):
     def __init__(self, parent=None):
-        super().__init__(parent)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(16)
-        header, header_layout = _card_layout()
-        _heading(header_layout, "OVERVIEW", "个人证件概览", "在一个窗口中管理证件、附件和有效期提醒。")
-        outer.addWidget(header)
-        cards = QGridLayout()
-        cards.setSpacing(12)
-        self.metric_values = []
-        for column, (title, _) in enumerate(
-            [("证件总数", "total"), ("近期到期", "soon"), ("已过期", "expired"), ("附件", "attachments")]
-        ):
-            card, layout = _card_layout()
-            layout.addWidget(_label(title, muted=True))
-            value = _label("—")
-            value.setStyleSheet("font-size: 23pt; font-weight: 700; color: #20323D;")
-            layout.addWidget(value)
-            self.metric_values.append(value)
-            cards.addWidget(card, 0, column)
-        outer.addLayout(cards)
-        upcoming_card, upcoming_layout = _card_layout()
+        super().__init__("总览", "重要证件，有序收好。", parent)
+        self.add_button = button("＋ 添加证件", self.add_record, "primary")
+        self.header.addWidget(self.add_button)
+        metrics, metrics_layout = card()
         row = QHBoxLayout()
-        row.addWidget(_label("近期到期证件"))
-        row.addStretch(1)
-        self.upcoming_count = _label("")
-        self.upcoming_count.setProperty("muted", True)
-        row.addWidget(self.upcoming_count)
-        upcoming_layout.addLayout(row)
-        self.table = self._make_table(["证件", "分类", "有效期", "状态"])
-        upcoming_layout.addWidget(self.table)
-        outer.addWidget(upcoming_card, 1)
+        self.metric_values = []
+        for index, title in enumerate(("全部证件", "90 天内到期", "已过期", "电子附件")):
+            if index:
+                divider = QFrame(); divider.setProperty("divider", True); divider.setFixedWidth(1)
+                row.addWidget(divider); row.addSpacing(12)
+            group = QVBoxLayout()
+            if index < 3:
+                filters = ({}, {"status":"soon"}, {"status":"expired"})[index]
+                group.addWidget(button(title, lambda checked=False, f=filters: self.navigate.emit(1,f), "metricLink"))
+            else:
+                group.addWidget(label(title, "muted"))
+            value = label("0", "metric")
+            group.addWidget(value)
+            self.metric_values.append(value)
+            row.addLayout(group, 1)
+        metrics_layout.addLayout(row)
+        self.outer.addWidget(metrics)
+        self.columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._wide_columns = None
+        self._reflow_timer = QTimer(self)
+        self._reflow_timer.setSingleShot(True)
+        self._reflow_timer.timeout.connect(self._reflow_columns)
+        self.columns.setSpacing(20)
+        upcoming, content = card()
+        top = QHBoxLayout()
+        top.addWidget(label("近期到期", "section"))
+        top.addStretch()
+        self.show_upcoming = button("查看全部 →", lambda: self.navigate.emit(1, {"status": "soon"}), "quiet")
+        top.addWidget(self.show_upcoming)
+        content.addLayout(top)
+        self.upcoming_hint = label("未来 90 天内到期的证件", "muted")
+        self.upcoming_hint.setToolTip("列出未来 90 天内到期的证件，与是否开启提醒无关。")
+        content.addWidget(self.upcoming_hint)
+        self.table = RecordTable(compact=True)
+        self.table.record_opened.connect(self.open_record)
+        content.addWidget(self.table)
+        self.empty = EmptyState("calendar", compact=True)
+        self.empty.primary.clicked.connect(self.add_record)
+        self.empty.secondary.clicked.connect(lambda: self.navigate.emit(1, {}))
+        content.addWidget(self.empty)
+        self.columns.addWidget(upcoming, 3, Qt.AlignmentFlag.AlignTop)
+        self.categories_card, category_layout = card()
+        category_heading = QHBoxLayout()
+        category_heading.addWidget(label("按分类浏览", "section")); category_heading.addStretch()
+        category_heading.addWidget(button("管理分类", lambda: self.navigate.emit(3, None), "quiet"))
+        category_layout.addLayout(category_heading)
+        self.category_rows = QVBoxLayout()
+        self.category_rows.setSpacing(8)
+        category_layout.addLayout(self.category_rows)
+        self.columns.addWidget(self.categories_card, 2, Qt.AlignmentFlag.AlignTop)
+        self.outer.addLayout(self.columns)
+        self.expired_notice = button("", lambda: self.navigate.emit(1, {"status": "expired"}), "quiet")
+        self.outer.addWidget(self.expired_notice)
+        self.outer.addStretch()
 
     def refresh(self):
         items = certificate_service.list_certificates()
-        soon = [
-            item for item in items
-            if item["expiry_kind"] == "dated"
-            and item["remaining_days"] is not None
-            and 0 <= item["remaining_days"] <= 90
-        ]
+        soon = sorted([item for item in items if item["remaining_days"] is not None and 0 <= item["remaining_days"] <= 90], key=lambda item: item["remaining_days"])
         expired = sum(item["status"] == "expired" for item in items)
-        attachments = sum(item["attachment_count"] for item in items)
-        for label, value in zip(self.metric_values, (len(items), len(soon), expired, attachments)):
-            label.setText(str(value))
-        soon.sort(key=lambda item: (item["remaining_days"] is None, item["remaining_days"] or 0))
-        self.upcoming_count.setText(f"{len(soon)} 项")
-        _fill_table(self.table, ["证件", "分类", "有效期", "状态"], [
-            [item["name"], item["category_name"], item["expiry_date"] or "—", item["status_label"]]
-            for item in soon[:8]
-        ])
+        for text, value in zip(self.metric_values, (len(items), len(soon), expired, sum(item["attachment_count"] for item in items))):
+            text.setText(str(value))
+        self.table.populate(soon[:4])
+        self.table.setVisible(bool(soon)); self.empty.setVisible(not soon)
+        self.add_button.setVisible(True)
+        self.show_upcoming.setVisible(bool(soon)); self.upcoming_hint.setVisible(bool(soon))
+        if items:
+            self.empty.configure("未来 90 天暂无到期证件", "有效期情况会在你打开应用时更新。", secondary="查看全部证件")
+        else:
+            self.empty.configure("重要资料，从这里收好", "添加证件后，在这里查看有效期和到期状态。", )
+        self.expired_notice.setText(f"有 {expired} 条证件已过期，查看并处理 →")
+        self.expired_notice.setVisible(bool(expired))
+        _clear_layout(self.category_rows)
+        for item in category_service.list_categories():
+            category_id = item["id"]
+            # Built-in identity is stable even when the user renames a category.
+            icon_name = "categories"
+            entry = CategoryEntry(item["name"], item["certificate_count"], lambda checked=False, cid=category_id: self.navigate.emit(1, {"category": cid}), icon_name)
+            self.category_rows.addWidget(entry)
 
-    @staticmethod
-    def _make_table(headers):
-        table = QTableWidget(0, len(headers))
-        table.setHorizontalHeaderLabels(headers)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setAlternatingRowColors(True)
-        table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        table.setMinimumHeight(210)
-        return table
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow_timer.start(0)
 
-
-def _fill_table(table, headers, rows):
-    table.setColumnCount(len(headers))
-    table.setHorizontalHeaderLabels(headers)
-    table.setRowCount(len(rows))
-    for row_index, row in enumerate(rows):
-        for column, value in enumerate(row):
-            item = QTableWidgetItem(str(value))
-            if column == 0:
-                item.setData(Qt.ItemDataRole.UserRole, row_index)
-            table.setItem(row_index, column, item)
-    table.resizeRowsToContents()
+    def _reflow_columns(self):
+        wide = self.width() >= (840 if self._wide_columns else 880)
+        if wide == self._wide_columns:
+            return
+        self._wide_columns = wide
+        self.columns.setDirection(QBoxLayout.Direction.LeftToRight if wide else QBoxLayout.Direction.TopToBottom)
+        if wide:
+            self.categories_card.setFixedWidth(330)
+        else:
+            # Let the layout size the card; never pin a child's minimum width
+            # to its parent's previous size during an interactive resize.
+            self.categories_card.setMinimumWidth(0)
+            self.categories_card.setMaximumWidth(16777215)
 
 
 class CertificatePage(Page):
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__("我的证件", "查找、整理和更新你的证件资料。", parent)
         self.items = []
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(16)
-        header, header_layout = _card_layout()
-        _heading(header_layout, "CERTIFICATES", "我的证件", "查看和维护本机保存的证件记录。")
-        controls = QHBoxLayout()
+        self.add_button = button("＋ 添加证件", self._add_in_category, "primary")
+        self.header.addWidget(self.add_button)
+        self.container, layout = card()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索名称、类型、分类、编号或签发机构")
+        self.search.setPlaceholderText("搜索名称、编号、类型或签发机构")
+        self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._filter)
         self.category_filter = QComboBox()
+        self.category_filter.setMinimumWidth(140)
         self.category_filter.currentIndexChanged.connect(self._filter)
-        controls.addWidget(self.search, 1)
-        controls.addWidget(self.category_filter)
-        header_layout.addLayout(controls)
-        outer.addWidget(header)
-
-        card, layout = _card_layout()
-        toolbar = QHBoxLayout()
-        self.count_label = _label("0 条")
-        self.count_label.setProperty("muted", True)
-        toolbar.addWidget(self.count_label)
-        toolbar.addStretch(1)
-        add_button = _button("添加证件", "primary")
-        view_button = _button("查看与附件")
-        edit_button = _button("编辑")
-        delete_button = _button("删除", "danger")
-        add_button.clicked.connect(self._add)
-        view_button.clicked.connect(self._view)
-        edit_button.clicked.connect(self._edit)
-        delete_button.clicked.connect(self._delete)
-        for button in (add_button, view_button, edit_button, delete_button):
-            toolbar.addWidget(button)
-        layout.addLayout(toolbar)
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["证件名称", "分类", "类型", "有效期", "状态", "剩余", "附件"])
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.table.doubleClicked.connect(self._view)
+        self.status_filter = QComboBox()
+        for text, key in (("全部状态", "all"), ("90 天内到期", "soon"), ("已过期", "expired"), ("正常", "normal"), ("长期有效", "no_expiry"), ("有效期待确认", "unknown")):
+            self.status_filter.addItem(text, key)
+        self.status_filter.currentIndexChanged.connect(self._filter)
+        self.filters = FilterBar((("搜索证件", self.search), ("证件分类", self.category_filter), ("有效期状态", self.status_filter)))
+        layout.addWidget(self.filters)
+        count_row = QHBoxLayout()
+        self.count_label = label("", "muted"); count_row.addWidget(self.count_label); count_row.addStretch()
+        self.reset_button = button("清除筛选", self._reset, "quiet")
+        count_row.addWidget(self.reset_button)
+        self.view_button = button("查看详情", self._view)
+        self.view_button.setEnabled(False); count_row.addWidget(self.view_button); layout.addLayout(count_row)
+        self.table = RecordTable()
+        self.table.record_opened.connect(self.open_record)
+        self.table.record_edited.connect(self._edit)
+        self.table.record_deleted.connect(self._delete)
+        self.table.itemSelectionChanged.connect(lambda: self.view_button.setEnabled(self._selected_id() is not None))
         layout.addWidget(self.table, 1)
-        outer.addWidget(card, 1)
+        self.empty = EmptyState()
+        self.empty.primary.clicked.connect(self._empty_primary)
+        self.empty.secondary.clicked.connect(self._empty_secondary)
+        layout.addWidget(self.empty)
+        self.container.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
+        self.outer.addWidget(self.container, 1)
+        self.outer.addStretch(0)
+
+    def _add_in_category(self):
+        self.add_record(category_id=self.category_filter.currentData())
+
+    def _empty_primary(self):
+        if self.empty_mode == "filtered":
+            self._reset()
+        else:
+            self._add_in_category()
+
+    def _empty_secondary(self):
+        if self.empty_mode == "welcome":
+            self.navigate.emit(4, None)
+        else:
+            self._reset()
 
     def refresh(self):
         self.items = certificate_service.list_certificates()
-        categories = category_service.list_categories()
-        selected_id = self.category_filter.currentData()
+        selected = self.category_filter.currentData()
         self.category_filter.blockSignals(True)
-        self.category_filter.clear()
-        self.category_filter.addItem("全部分类", None)
-        for category in categories:
-            self.category_filter.addItem(category["name"], category["id"])
-        index = self.category_filter.findData(selected_id)
-        self.category_filter.setCurrentIndex(index if index >= 0 else 0)
+        self.category_filter.clear(); self.category_filter.addItem("全部分类", None)
+        for item in category_service.list_categories():
+            self.category_filter.addItem(item["name"], item["id"])
+        self.category_filter.setCurrentIndex(max(0, self.category_filter.findData(selected)))
         self.category_filter.blockSignals(False)
         self._filter()
+
+    def apply_filter(self, value):
+        blockers = [QSignalBlocker(control) for control in (self.search, self.category_filter, self.status_filter)]
+        self.search.clear()
+        self.category_filter.setCurrentIndex(max(0, self.category_filter.findData(value.get("category"))))
+        self.status_filter.setCurrentIndex(max(0, self.status_filter.findData(value.get("status", "all"))))
+        del blockers
+        self.table.clearSelection()
+        self._filter()
+        if value.get("record_id") is not None:
+            self.table.focus_record(value["record_id"])
+
+    def _reset(self):
+        self.apply_filter({})
 
     def _filter(self, *_):
         query = self.search.text().strip().casefold()
         category_id = self.category_filter.currentData()
-        visible = [
-            item for item in self.items
-            if (not category_id or item["category_id"] == category_id)
-            and (
-                not query
-                or query in " ".join(
-                    str(item[key] or "")
-                    for key in ("name", "category_name", "certificate_type", "number", "issuer")
-                ).casefold()
-            )
-        ]
-        self.count_label.setText(f"{len(visible)} 条证件")
-        self.table.setRowCount(len(visible))
-        for row, item in enumerate(visible):
-            remaining = "—" if item["remaining_days"] is None else f"{item['remaining_days']} 天"
-            values = [item["name"], item["category_name"], item["certificate_type"], item["expiry_date"] or "—", item["status_label"], remaining, str(item["attachment_count"])]
-            for column, value in enumerate(values):
-                cell = QTableWidgetItem(value)
-                if column == 0:
-                    cell.setData(Qt.ItemDataRole.UserRole, item["id"])
-                self.table.setItem(row, column, cell)
-        self.table.resizeRowsToContents()
+        status = self.status_filter.currentData()
+        visible = []
+        for item in self.items:
+            if category_id and item["category_id"] != category_id:
+                continue
+            if query and query not in " ".join(str(item.get(key) or "") for key in ("name", "number", "category_name", "certificate_type", "issuer")).casefold():
+                continue
+            if status == "soon":
+                if item["remaining_days"] is None or not 0 <= item["remaining_days"] <= 90:
+                    continue
+            elif status not in (None, "all") and item["status"] != status:
+                continue
+            visible.append(item)
+        self.table.populate(visible)
+        description = [f"{len(visible)} 条证件"]
+        if category_id:
+            description.append(self.category_filter.currentText())
+        if status not in (None, "all"):
+            description.append(self.status_filter.currentText())
+        self.count_label.setText(" · ".join(description))
+        self.view_button.setEnabled(self._selected_id() is not None)
+        self.table.setToolTip("单击选择；双击或按回车 / 空格查看详情")
+        self.table.setVisible(bool(visible))
+        self.empty.setVisible(not visible)
+        self.container.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                     QSizePolicy.Policy.Expanding if visible else QSizePolicy.Policy.Maximum)
+        self.outer.setStretch(1, 1 if visible else 0)
+        self.outer.setStretch(2, 0 if visible else 1)
+        filtered = bool(query or category_id or status not in (None, "all"))
+        self.empty_mode = "welcome" if not self.items and not filtered else "category" if category_id and not query and status in (None, "all") else "filtered"
+        if self.empty_mode == "welcome":
+            self.empty.configure("添加第一份证件", "记录基本信息和有效期，电子附件随时补充。\n从这里开始建立你的个人资料库。", "＋ 添加证件", "从备份恢复")
+        elif self.empty_mode == "category":
+            self.empty.configure(f"“{self.category_filter.currentText()}”暂无证件", "添加时会为你预选当前分类。", "＋ 添加此分类证件", "查看全部")
+        else:
+            self.empty.configure("没有找到符合条件的证件", "可以调整搜索词、分类或有效期状态。", "清除筛选")
+        welcome = self.empty_mode == "welcome" and not visible
+        self.filters.setVisible(not welcome)
+        self.count_label.setVisible(True)
+        self.view_button.setVisible(bool(visible))
+        self.add_button.setVisible(bool(visible) or self.empty_mode == "filtered")
+        self.reset_button.setVisible(filtered and bool(visible))
 
     def _selected_id(self):
         row = self.table.currentRow()
-        if row < 0:
-            QMessageBox.information(self, "选择证件", "请先选择一条证件记录。")
-            return None
-        item = self.table.item(row, 0)
-        return item.data(Qt.ItemDataRole.UserRole) if item else None
+        item = self.table.item(row, 0) if row >= 0 else None
+        return item.data(Qt.ItemDataRole.UserRole) if item and self.table.selectedItems() else None
 
-    def _add(self):
-        dialog = CertificateDialog(category_service.list_categories(), parent=self)
-        if dialog.exec() == dialog.DialogCode.Accepted:
-            self.refresh()
-            CertificateDetailsDialog(dialog.saved_id, self).exec()
-            self.refresh()
+    def _view(self):
+        record_id = self._selected_id()
+        if record_id is not None:
+            self.open_record(record_id)
 
-    def _view(self, *_):
-        certificate_id = self._selected_id()
-        if certificate_id is None:
+    def _edit(self, record_id=None):
+        record_id = self._selected_id() if record_id is None else record_id
+        if record_id is None:
             return
-        CertificateDetailsDialog(certificate_id, self).exec()
-        self.refresh()
-
-    def _edit(self):
-        certificate_id = self._selected_id()
-        if certificate_id is None:
-            return
-        certificate = certificate_service.get_certificate(certificate_id)
-        dialog = CertificateDialog(category_service.list_categories(), certificate, self)
-        if dialog.exec() == dialog.DialogCode.Accepted:
+        record = certificate_service.get_certificate(record_id)
+        if record and CertificateDialog(category_service.list_categories(), record, self).exec() == QDialog.DialogCode.Accepted:
             self.refresh()
 
-    def _delete(self):
-        certificate_id = self._selected_id()
-        if certificate_id is None:
-            return
-        result = QMessageBox.question(self, "删除证件", "删除该证件会同时删除关联附件，确定继续吗？")
-        if result != QMessageBox.StandardButton.Yes:
+    def _delete(self, record_id=None):
+        record_id = self._selected_id() if record_id is None else record_id
+        record = certificate_service.get_certificate(record_id) if record_id is not None else None
+        if not record or not confirm(self, "删除证件", f"删除“{record['name']}”及其{len(record['attachments'])}个附件？此操作无法直接撤销。", "删除证件", True):
             return
         try:
-            cleanup_failed = certificate_service.delete_certificate(certificate_id)
-        except ValueError as error:
-            QMessageBox.warning(self, "证件未删除", str(error))
+            cleanup_failed = certificate_service.delete_certificate(record_id)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "未能删除", str(error))
             return
         self.refresh()
-        message = "证件及关联附件已删除。"
         if cleanup_failed:
-            message += "部分附件文件未能清理，请检查附件目录。"
-        QMessageBox.information(self, "操作完成", message)
+            QMessageBox.warning(self, "记录已删除", "部分附件文件未能清理，请检查目录权限。")
 
 
 class ReminderPage(Page):
     def __init__(self, parent=None):
-        super().__init__(parent)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        card, layout = _card_layout()
-        _heading(layout, "REMINDERS", "到期提醒", "显示已启用提醒且进入提醒期限的证件。")
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["证件", "分类", "有效期", "剩余", "提醒设置"])
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.table, 1)
-        outer.addWidget(card, 1)
+        super().__init__("到期提醒", "及时查看已进入提醒期的证件。", parent)
+        self.items = []
+        self.header.addWidget(button("查看已过期证件 →", lambda: self.navigate.emit(1, {"status": "expired"}), "quiet"))
+        container, layout = card()
+        self.search = QLineEdit(); self.search.setPlaceholderText("搜索证件名称或类型"); self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        self.category_filter = QComboBox(); self.category_filter.setMinimumWidth(140)
+        self.category_filter.currentIndexChanged.connect(self._filter)
+        self.days_filter = QComboBox()
+        for name, days in (("全部剩余天数", None), ("今天到期", 0), ("7 天内", 7), ("30 天内", 30)):
+            self.days_filter.addItem(name, days)
+        self.days_filter.currentIndexChanged.connect(self._filter)
+        layout.addWidget(FilterBar((("搜索证件", self.search), ("证件分类", self.category_filter), ("距到期天数", self.days_filter))))
+        counter = QHBoxLayout()
+        self.count = label("", "muted"); counter.addWidget(self.count); counter.addStretch()
+        self.reset_button = button("清除筛选", self._reset, "quiet"); counter.addWidget(self.reset_button)
+        self.view_button = button("查看详情", self._view); counter.addWidget(self.view_button); layout.addLayout(counter)
+        self.view_button.setEnabled(False)
+        self.table = RecordTable(reminder=True)
+        self.table.record_opened.connect(self.open_record)
+        self.table.itemSelectionChanged.connect(lambda: self.view_button.setEnabled(bool(self.table.selectedItems())))
+        layout.addWidget(self.table,1)
+        self.empty = EmptyState("calendar", compact=True)
+        self.empty.primary.clicked.connect(self._empty_action)
+        layout.addWidget(self.empty)
+        container.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
+        self.container = container
+        self.outer.addWidget(container,1)
+        note = QHBoxLayout()
+        note.addWidget(label("提醒在应用内查看", "muted")); note.addStretch()
+        self.rule_button = button("展开提醒规则", self._toggle_rule, "quiet")
+        note.addWidget(self.rule_button); self.outer.addLayout(note)
+        self.rule = label("仅显示已开启提醒、未过期且进入各自提前提醒天数的证件。\n“距到期”是当前剩余时间，“提前提醒”是该证件设置的提醒阈值。提醒不发送系统推送。", "notice")
+        self.rule.hide(); self.outer.addWidget(self.rule)
+        self.outer.addStretch(0)
+
+    def _toggle_rule(self):
+        opened = self.rule.isHidden()
+        self.rule.setVisible(opened)
+        self.rule_button.setText("收起提醒规则" if opened else "展开提醒规则")
+
+    def _empty_action(self):
+        if self.filtered:
+            self._reset()
+        else:
+            self.navigate.emit(1, {})
 
     def refresh(self):
-        rows = [item for item in certificate_service.list_certificates() if item["reminder_due"]]
-        _fill_table(self.table, ["证件", "分类", "有效期", "剩余", "提醒设置"], [
-            [item["name"], item["category_name"], item["expiry_date"], f"{item['remaining_days']} 天", f"提前 {item['remind_days']} 天"]
-            for item in rows
-        ])
+        self.items = certificate_service.list_certificates()
+        selected = self.category_filter.currentData()
+        self.category_filter.blockSignals(True)
+        self.category_filter.clear(); self.category_filter.addItem("全部分类", None)
+        for item in category_service.list_categories():
+            self.category_filter.addItem(item["name"], item["id"])
+        self.category_filter.setCurrentIndex(max(0, self.category_filter.findData(selected)))
+        self.category_filter.blockSignals(False)
+        self._filter()
+
+    def _reset(self):
+        self.search.clear(); self.category_filter.setCurrentIndex(0); self.days_filter.setCurrentIndex(0)
+
+    def _filter(self, *_):
+        category_id = self.category_filter.currentData()
+        days = self.days_filter.currentData()
+        query = self.search.text().strip().casefold()
+        def matches(item):
+            return (item["reminder_due"] and (not category_id or item["category_id"] == category_id)
+                    and (days is None or item["remaining_days"] <= days)
+                    and (not query or query in f"{item['name']} {item['certificate_type']}".casefold()))
+        items = sorted([item for item in self.items if matches(item)], key=lambda item: item["remaining_days"] if item["remaining_days"] is not None else 999999)
+        self.table.populate(items)
+        self.table.setVisible(bool(items)); self.empty.setVisible(not items)
+        self.container.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                     QSizePolicy.Policy.Expanding if items else QSizePolicy.Policy.Maximum)
+        self.outer.setStretch(1, 1 if items else 0)
+        self.outer.setStretch(self.outer.count()-1, 0 if items else 1)
+        self.count.setText(f"{len(items)} 条证件")
+        self.filtered = bool(query or category_id or days is not None)
+        self.reset_button.setVisible(self.filtered and bool(items))
+        self.count.setVisible(True)
+        self.view_button.setVisible(bool(items))
+        self.empty.configure("没有符合条件的提醒" if self.filtered else "当前暂无到期提醒",
+                             "调整筛选条件，查看其他提醒。" if self.filtered else "已进入提醒期的证件会显示在这里。\n可在证件详情中设置提前提醒天数。",
+                             "清除筛选" if self.filtered else "查看我的证件")
+
+    def _view(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            self.open_record(self.table.item(row, 0).data(Qt.ItemDataRole.UserRole))
 
 
 class CategoryPage(Page):
-    """Keep destructive controls in one toolbar, not repeated on every row."""
-
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.categories = []
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(16)
-        header, head_layout = _card_layout()
-        _heading(head_layout, "ORGANIZE", "证件分类", "分类名称均可修改；删除分类时可将证件转入其他分类。")
-        outer.addWidget(header)
+        super().__init__("证件分类", "按你的习惯整理，每个分类都可自由命名。", parent)
+        self.expanded_id = None; self.categories = []; self.drafts = {}; self.new_draft = ""
+        self.header.addWidget(button("＋ 添加分类", self._add, "primary"))
+        self.notice = label("", "notice"); self.notice.hide(); self.outer.addWidget(self.notice)
+        self.rows = QVBoxLayout(); self.rows.setSpacing(10); self.outer.addLayout(self.rows); self.outer.addStretch()
+        self.icons = []; theme().changed.connect(self._recolor)
 
-        list_card, list_layout = _card_layout()
-        top = QHBoxLayout()
-        top.addWidget(_label("当前分类"))
-        top.addStretch(1)
-        self.count = _label("")
-        self.count.setProperty("muted", True)
-        top.addWidget(self.count)
-        list_layout.addLayout(top)
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["分类名称", "证件数量", "类别"])
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        list_layout.addWidget(self.table)
-        actions = QHBoxLayout()
-        self.rename_button = _button("修改所选分类")
-        self.delete_button = _button("删除所选分类", "danger")
-        self.rename_button.clicked.connect(self._rename)
-        self.delete_button.clicked.connect(self._delete)
-        actions.addWidget(self.rename_button)
-        actions.addWidget(self.delete_button)
-        actions.addStretch(1)
-        list_layout.addLayout(actions)
-        outer.addWidget(list_card, 1)
+    def _recolor(self):
+        for icon in self.icons: icon.setPixmap(line_icon("categories",theme().colors["accent"]).pixmap(26,26))
 
-        add_card, add_layout = _card_layout()
-        _heading(add_layout, "NEW CATEGORY", "添加分类", "最多40个字符，分类名称不能重复。")
-        add_row = QHBoxLayout()
-        self.name_edit = QLineEdit()
-        self.name_edit.setPlaceholderText("例如：出国材料")
-        self.name_edit.setMaxLength(40)
-        add = _button("添加分类", "primary")
-        add.clicked.connect(self._add)
-        add_row.addWidget(self.name_edit, 1)
-        add_row.addWidget(add)
-        add_layout.addLayout(add_row)
-        outer.addWidget(add_card)
+    def has_drafts(self):
+        saved = {c["id"]:c["name"] for c in self.categories}
+        return bool(self.new_draft or any(value != saved.get(cid,value) for cid,value in self.drafts.items()))
 
     def refresh(self):
         self.categories = category_service.list_categories()
-        self.count.setText(f"{len(self.categories)} 个分类")
-        self.table.setRowCount(len(self.categories))
-        for row, category in enumerate(self.categories):
-            name = QTableWidgetItem(category["name"])
-            name.setData(Qt.ItemDataRole.UserRole, category["id"])
-            self.table.setItem(row, 0, name)
-            self.table.setItem(row, 1, QTableWidgetItem(str(category["certificate_count"])))
-            self.table.setItem(row, 2, QTableWidgetItem("预设" if category["is_builtin"] else "自定义"))
-        self.table.resizeRowsToContents()
+        valid = {c["id"] for c in self.categories}
+        self.drafts = {cid:value for cid,value in self.drafts.items() if cid in valid}
+        self.icons = []; _clear_layout(self.rows)
+        for category in self.categories:
+            cid=category["id"]; container,layout=card(); layout.setContentsMargins(18,14,18,14)
+            row=QHBoxLayout(); row.setSpacing(14)
+            icon=label(); icon.setFixedSize(28,28); self.icons.append(icon); row.addWidget(icon)
+            title=ElidedLabel(category["name"]); title.setProperty("section",True); row.addWidget(title,1)
+            row.addWidget(label(f"{category['certificate_count']} 份", "badge"))
+            opened=self.expanded_id==cid
+            manage=button("收起管理" if opened else "展开管理",lambda checked=False,i=cid:self._toggle(i),"quiet")
+            manage.setAccessibleName(f"{'收起' if opened else '展开'}{category['name']}的管理操作")
+            row.addWidget(manage); layout.addLayout(row)
+            if opened:
+                controls=QHBoxLayout()
+                edit=QLineEdit(self.drafts.get(cid,category["name"])); edit.setMaxLength(40); edit.setAccessibleName("分类名称")
+                edit.textChanged.connect(lambda text,i=cid:self.drafts.__setitem__(i,text))
+                error=label("","error"); error.hide()
+                controls.addWidget(edit,1)
+                save=button("保存",lambda checked=False,i=cid,e=edit,l=error:self._rename(i,e,l),"primary")
+                edit.returnPressed.connect(save.click); controls.addWidget(save)
+                controls.addWidget(button("取消修改",lambda checked=False,i=cid:self._cancel_edit(i)))
+                layout.addLayout(controls); layout.addWidget(error)
+                footer=QHBoxLayout(); footer.addWidget(label("收起保留草稿，保存后生效。", "muted"),1)
+                remove=button("删除分类",lambda checked=False,c=category:self._delete(c),"danger")
+                remove.setEnabled(len(self.categories)>1); remove.setToolTip("至少保留一个分类" if len(self.categories)==1 else "可转移证件后删除")
+                footer.addWidget(remove); layout.addLayout(footer)
+            self.rows.addWidget(container)
+        self._recolor()
 
-    def _selected(self):
-        row = self.table.currentRow()
-        if row < 0:
-            QMessageBox.information(self, "选择分类", "请先选择一个分类。")
-            return None
-        identifier = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-        return next((item for item in self.categories if item["id"] == identifier), None)
+    def _toggle(self,cid):
+        self.expanded_id=None if self.expanded_id==cid else cid; self.refresh()
+
+    def _cancel_edit(self,cid):
+        self.drafts.pop(cid,None); self.expanded_id=None; self.refresh()
+
+    def keyPressEvent(self,event):
+        if event.key()==Qt.Key.Key_Escape and self.expanded_id is not None:
+            self.expanded_id=None; self.refresh(); event.accept()
+        else: super().keyPressEvent(event)
 
     def _add(self):
-        try:
-            category_service.add_category(self.name_edit.text())
-        except ValueError as error:
-            QMessageBox.warning(self, "分类未添加", str(error))
-            return
-        self.name_edit.clear()
-        self.refresh()
+        dialog=NativeDialog(self); dialog.setWindowTitle("添加分类"); dialog.setMinimumWidth(420)
+        layout=QVBoxLayout(dialog); layout.setContentsMargins(24,24,24,24); layout.setSpacing(14)
+        layout.addWidget(label("添加分类","section")); layout.addWidget(label("分类名称","fieldLabel"))
+        edit=QLineEdit(self.new_draft); edit.setMaxLength(40); edit.setPlaceholderText("例如：职业资格"); layout.addWidget(edit)
+        edit.textChanged.connect(lambda text:setattr(self,"new_draft",text))
+        layout.addWidget(label("最多40个字符；返回后可继续填写。","muted"))
+        error=label("","error"); error.hide(); layout.addWidget(error)
+        def save():
+            try: category_service.add_category(edit.text())
+            except (ValueError,OSError,sqlite3.Error) as exc:
+                error.setText(str(exc)); error.show(); edit.setFocus(); return
+            self.new_draft=""; dialog.accept()
+        row=QHBoxLayout(); row.addStretch(); row.addWidget(button("返回",dialog.reject))
+        submit=button("添加分类",save,"primary"); submit.setDefault(True); row.addWidget(submit); layout.addLayout(row)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            self.refresh(); self.notice.setText("分类已添加。"); self.notice.show()
 
-    def _rename(self):
-        category = self._selected()
-        if not category:
-            return
-        name, accepted = QInputDialog.getText(self, "修改分类名称", "分类名称", text=category["name"])
-        if not accepted:
-            return
-        try:
-            category_service.rename_category(category["id"], name)
-        except ValueError as error:
-            QMessageBox.warning(self, "名称未保存", str(error))
-            return
-        self.refresh()
+    def _rename(self,cid,edit,error):
+        try: category_service.rename_category(cid,edit.text())
+        except (ValueError,OSError,sqlite3.Error) as exc:
+            error.setText(str(exc)); error.show(); edit.setFocus(); return
+        self.drafts.pop(cid,None); self.expanded_id=None; self.refresh()
+        self.notice.setText("分类名称已保存。"); self.notice.show()
 
-    def _delete(self):
-        category = self._selected()
-        if not category:
-            return
-        target_id = None
-        if category["certificate_count"]:
-            targets = [item for item in self.categories if item["id"] != category["id"]]
-            names = [item["name"] for item in targets]
-            selected, accepted = QInputDialog.getItem(
-                self, "转移证件", f"该分类有 {category['certificate_count']} 条证件，选择转入分类：", names, 0, False
-            )
-            if not accepted:
-                return
-            target_id = next(item["id"] for item in targets if item["name"] == selected)
-        result = QMessageBox.question(
-            self, "删除分类", f"确定删除“{category['name']}”吗？" + ("证件将转入所选分类。" if target_id else "")
-        )
-        if result != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            moved_count, target_name = category_service.delete_category(category["id"], target_id)
-        except ValueError as error:
-            QMessageBox.warning(self, "分类未删除", str(error))
-            return
-        self.refresh()
-        moved = f"{moved_count} 条证件已转入“{target_name}”。" if moved_count else ""
-        QMessageBox.information(self, "分类已删除", moved or "所选分类已删除。")
+    def _delete(self,category):
+        if len(self.categories)<=1: return
+        dialog=NativeDialog(self); dialog.setWindowTitle("删除分类"); dialog.setMinimumWidth(440)
+        layout=QVBoxLayout(dialog); layout.setContentsMargins(24,24,24,24); layout.setSpacing(16)
+        layout.addWidget(label(f"删除“{category['name']}”？","section"))
+        target=QComboBox(); target.addItem("请选择转入分类",None)
+        for item in self.categories:
+            if item["id"]!=category["id"]: target.addItem(item["name"],item["id"])
+        count=category["certificate_count"]
+        if count:
+            layout.addWidget(label(f"{count}份证件及附件将保留，请选择转入分类：")); layout.addWidget(target)
+        else: layout.addWidget(label("分类为空，删除不会影响其他证件。"))
+        error=label("","error"); error.hide(); layout.addWidget(error)
+        def remove():
+            if count and target.currentData() is None: return
+            try: category_service.delete_category(category["id"],target.currentData() if count else None)
+            except (ValueError,OSError,sqlite3.Error) as exc:
+                error.setText(str(exc)); error.show(); return
+            self.drafts.pop(category["id"],None); dialog.accept()
+        row=QHBoxLayout(); row.addStretch(); cancel=button("取消",dialog.reject); cancel.setDefault(True); row.addWidget(cancel)
+        submit=button("转移并删除" if count else "删除分类",remove,"danger"); submit.setEnabled(not count)
+        target.currentIndexChanged.connect(lambda _:submit.setEnabled(target.currentData() is not None)); row.addWidget(submit); layout.addLayout(row)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            self.expanded_id=None; self.refresh(); self.notice.setText("分类已删除，证件已转移。" if count else "分类已删除。"); self.notice.show()
 
 
 class _LocalArchive:
     def __init__(self, path):
-        self.path = Path(path)
-        self.filename = self.path.name
+        self.path = Path(path); self.filename = self.path.name
 
     def save(self, destination):
         shutil.copyfile(self.path, destination)
 
 
-class _TaskRunner(QObject):
-    """Run file operations off the GUI thread and return results by Qt signals."""
-
-    def __init__(self, page, button, function, on_success):
-        from PySide6.QtCore import QThreadPool
-
-        super().__init__(page)
-        self.page = page
-        self.button = button
-        self.function = function
-        self.on_success = on_success
-        self.pool = QThreadPool.globalInstance()
-        self.worker = _Worker(function)
-        self.worker.signals.succeeded.connect(self._success)
-        self.worker.signals.failed.connect(self._failure)
-        self.worker.signals.finished.connect(self._finished)
-        button.setEnabled(False)
-        button.setText("处理中…")
-        page.window().setEnabled(False)
-
-    def start(self):
-        self.pool.start(self.worker)
-
-    def _success(self, value):
-        self.page.window().setEnabled(True)
-        self.on_success(value)
-
-    def _failure(self, message):
-        self.page.window().setEnabled(True)
-        QMessageBox.warning(self.page, "操作未完成", message)
-
-    def _finished(self):
-        self.button.setEnabled(True)
-        self.button.setText(self.button.property("originalText"))
-
-
 class DataPage(Page):
     def __init__(self, *, on_restore=None, parent=None):
-        super().__init__(parent)
-        self.on_restore = on_restore
-        self._tasks = set()
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(16)
-        header, header_layout = _card_layout()
-        _heading(header_layout, "LOCAL DATA", "数据管理", "备份、恢复或导出本机证件资料。数据仅保存在此设备。")
-        outer.addWidget(header)
+        super().__init__("数据管理", "备份重要资料，安心整理每一份证件。", parent)
+        self.on_restore=on_restore; self.busy=False; self.retry_actions={}; self.feedbacks={}; self.retry_buttons={}
+        self.columns=QBoxLayout(QBoxLayout.Direction.LeftToRight); self.columns.setSpacing(18)
+        self._wide=None; self._reflow_timer=QTimer(self); self._reflow_timer.setSingleShot(True); self._reflow_timer.timeout.connect(self._reflow)
+        backup,bl=card(); bl.addWidget(label("备份与恢复","section"))
+        bl.addWidget(label("保存账户、证件和附件，重要修改前留一份备份。","muted"))
+        row=QHBoxLayout(); self.backup_button=button("立即备份",self._backup,"primary"); row.addWidget(self.backup_button)
+        row.addWidget(button("选择外部备份",self._restore)); row.addStretch(); bl.addLayout(row)
+        bl.addWidget(label("最近备份 · 选择一份后恢复","fieldLabel"))
+        self.backup_list=QListWidget(); self.backup_list.setMinimumHeight(150); self.backup_list.setMaximumHeight(230)
+        self.backup_list.setAccessibleName("备份列表，选择后可恢复")
+        self.backup_list.itemSelectionChanged.connect(self._backup_selected); bl.addWidget(self.backup_list)
+        row=QHBoxLayout(); self.restore_button=button("恢复所选备份",self._restore_selected); self.restore_button.setEnabled(False)
+        row.addWidget(self.restore_button); row.addStretch(); row.addWidget(button("打开备份目录",lambda:self._open_folder(get_runtime_paths().backups),"quiet")); bl.addLayout(row)
+        self._add_feedback(bl,"backup"); self._add_feedback(bl,"restore")
+        self.columns.addWidget(backup,3)
+        self.columns.setAlignment(backup,Qt.AlignmentFlag.AlignTop)
+        export,el=card(); el.addWidget(label("导出证件清单","section"))
+        el.addWidget(label("生成CSV表格，不包含电子附件。\n备份用于恢复，CSV用于查看与整理。","muted"))
+        self.include_number=QCheckBox("包含完整证件编号"); el.addWidget(self.include_number)
+        self.export_note=label("默认遮蔽编号，仅保留末4位。","muted"); el.addWidget(self.export_note)
+        self.export_button=button("导出 CSV",self._export); el.addWidget(self.export_button)
+        el.addWidget(button("打开导出目录",lambda:self._open_folder(get_runtime_paths().exports),"quiet"))
+        self._add_feedback(el,"export"); self.columns.addWidget(export,2)
+        self.columns.setAlignment(export,Qt.AlignmentFlag.AlignTop); self.outer.addLayout(self.columns)
+        self.storage_button=button("数据位置",self._toggle_storage,"quiet"); self.outer.addWidget(self.storage_button,0,Qt.AlignmentFlag.AlignLeft)
+        self.storage,sl=card(); sl.addWidget(label("程序所在文件夹","section"))
+        path=label(str(get_runtime_paths().root),"muted"); path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); sl.addWidget(path)
+        sl.addWidget(label("数据库、附件、备份、导出、日志和主题设置均保存在此处。","muted"))
+        row=QHBoxLayout(); row.addWidget(button("打开程序文件夹",lambda:self._open_folder(get_runtime_paths().root))); row.addStretch(); sl.addLayout(row)
+        self.storage.hide(); self.outer.addWidget(self.storage)
+        self.advanced_button=button("高级操作",self._toggle_advanced,"quiet"); self.outer.addWidget(self.advanced_button,0,Qt.AlignmentFlag.AlignLeft)
+        self.advanced,al=card(); al.addWidget(label("清空个人资料","section"))
+        al.addWidget(label("删除证件、附件、导出和自定义分类。保留账户、现存预设分类及备份。","muted"))
+        self.clear_button=button("清空个人资料",self._clear,"danger"); al.addWidget(self.clear_button,0,Qt.AlignmentFlag.AlignLeft)
+        self._add_feedback(al,"clear"); self.advanced.hide(); self.outer.addWidget(self.advanced); self.outer.addStretch()
+        theme().changed.connect(self._disclosure_icons); self._disclosure_icons()
 
-        backup_card, backup_layout = _card_layout()
-        backup_layout.addWidget(_label("本机备份"))
-        backup_layout.addWidget(_label("备份文件包含证件数据库和附件，请妥善保管。", muted=True))
-        backup_row = QHBoxLayout()
-        self.backup_button = _button("立即备份", "primary")
-        self.restore_button = _button("从备份恢复")
-        self.backup_button.setProperty("originalText", "立即备份")
-        self.restore_button.setProperty("originalText", "从备份恢复")
-        self.backup_button.clicked.connect(self._backup)
-        self.restore_button.clicked.connect(self._restore)
-        backup_row.addWidget(self.backup_button)
-        backup_row.addWidget(self.restore_button)
-        backup_row.addStretch(1)
-        self.backup_folder_button = _button("打开备份目录")
-        self.backup_folder_button.clicked.connect(self._open_backup_folder)
-        backup_row.addWidget(self.backup_folder_button)
-        backup_layout.addLayout(backup_row)
-        self.backup_list = QListWidget()
-        self.backup_list.setMaximumHeight(130)
-        backup_layout.addWidget(self.backup_list)
-        outer.addWidget(backup_card)
+    def _disclosure_icons(self):
+        for trigger,panel in ((self.storage_button,self.storage),(self.advanced_button,self.advanced)):
+            trigger.setIcon(line_icon("chevron" if panel.isHidden() else "down",theme().colors["accent"]))
 
-        export_card, export_layout = _card_layout()
-        export_layout.addWidget(_label("导出证件清单"))
-        export_layout.addWidget(_label("CSV 固定保存在 EXE 同目录的 exports 文件夹；默认隐藏完整证件编号。", muted=True))
-        export_row = QHBoxLayout()
-        self.include_number = QCheckBox("导出完整证件编号")
-        self.export_button = _button("导出 CSV", "primary")
-        self.export_button.setProperty("originalText", "导出 CSV")
-        self.export_button.clicked.connect(self._export)
-        export_folder_button = _button("打开导出目录")
-        export_folder_button.clicked.connect(self._open_export_folder)
-        export_row.addWidget(self.include_number)
-        export_row.addStretch(1)
-        export_row.addWidget(export_folder_button)
-        export_row.addWidget(self.export_button)
-        export_layout.addLayout(export_row)
-        outer.addWidget(export_card)
+    def _add_feedback(self,layout,kind):
+        message=label("","notice"); message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        message.setFocusPolicy(Qt.FocusPolicy.StrongFocus); message.hide(); layout.addWidget(message); self.feedbacks[kind]=message
+        retry=button("重试",lambda checked=False,k=kind:self._retry(k)); retry.hide(); layout.addWidget(retry,0,Qt.AlignmentFlag.AlignLeft); self.retry_buttons[kind]=retry
 
-        clear_card, clear_layout = _card_layout()
-        clear_layout.addWidget(_label("清空个人数据"))
-        clear_layout.addWidget(_label("清空证件、附件和自定义分类；账户及预设分类保留。清空前会自动生成备份。", muted=True))
-        clear_row = QHBoxLayout()
-        clear_row.addStretch(1)
-        self.clear_button = _button("清空个人数据", "danger")
-        self.clear_button.setProperty("originalText", "清空个人数据")
-        self.clear_button.clicked.connect(self._clear)
-        clear_row.addWidget(self.clear_button)
-        clear_layout.addLayout(clear_row)
-        outer.addWidget(clear_card)
-        outer.addStretch(1)
+    def resizeEvent(self,event):
+        super().resizeEvent(event); self._reflow_timer.start(0)
+
+    def _reflow(self):
+        wide=self.width()>=(800 if self._wide else 840)
+        if wide != self._wide:
+            self._wide=wide; self.columns.setDirection(QBoxLayout.Direction.LeftToRight if wide else QBoxLayout.Direction.TopToBottom)
+
+    def _toggle_storage(self):
+        self.storage.setVisible(self.storage.isHidden()); self._disclosure_icons()
+
+    def _toggle_advanced(self):
+        self.advanced.setVisible(self.advanced.isHidden()); self._disclosure_icons()
+
+    def _backup_selected(self):
+        item=self.backup_list.currentItem(); self.restore_button.setEnabled(bool(item and item.data(Qt.ItemDataRole.UserRole)) and not self.busy)
 
     def refresh(self):
+        item=self.backup_list.currentItem(); selected=item.data(Qt.ItemDataRole.UserRole) if item else None
         self.backup_list.clear()
+        count=len(certificate_service.list_certificates()); self.export_button.setEnabled(bool(count) and not self.busy)
+        self.export_note.setText("默认遮蔽编号，仅保留末4位。" if count else "暂无证件，添加资料后可导出。")
+        from datetime import datetime
         for path in backup_service.list_backups():
-            self.backup_list.addItem(f"{path.name}    ·    {path.stat().st_size:,} B")
+            try: stat=path.stat()
+            except OSError: continue
+            row=QListWidgetItem(f"{path.name}\n{datetime.fromtimestamp(stat.st_mtime):%Y-%m-%d %H:%M} · {stat.st_size/1024:.1f} KB")
+            row.setData(Qt.ItemDataRole.UserRole,str(path)); row.setToolTip(str(path)); self.backup_list.addItem(row)
+            if str(path)==selected: self.backup_list.setCurrentItem(row)
+        if not self.backup_list.count():
+            row=QListWidgetItem("暂无备份\n可先点击“立即备份”保存当前资料")
+            row.setFlags(Qt.ItemFlag.NoItemFlags); self.backup_list.addItem(row)
+        self._backup_selected()
 
-    def _run_task(self, button, function, on_success):
-        runner = _TaskRunner(self, button, function, on_success)
-        self._tasks.add(runner)
-        runner.worker.signals.finished.connect(lambda: self._tasks.discard(runner))
-        runner.start()
+    def _retry(self,kind):
+        action=self.retry_actions.get(kind)
+        if action and not self.busy: action()
+
+    def _run_task(self,kind,title,function,on_success,retry):
+        if self.busy: return
+        self.busy=True; self.retry_actions[kind]=retry; self.retry_buttons[kind].hide()
+        message=self.feedbacks[kind]; message.setText(title+"…"); message.show()
+        try:
+            value,error=BusyDialog(self,title,function).execute()
+        finally:
+            self.busy=False
+        if error:
+            try: self.refresh()
+            except (OSError,sqlite3.Error): pass
+            message.setText(f"操作未完成：{error}"); message.show(); message.setFocus()
+            self.retry_buttons[kind].show(); return
+        on_success(value)
+
+    def _complete(self,kind,text):
+        self.refresh(); self.feedbacks[kind].setText(text); self.feedbacks[kind].show(); self.feedbacks[kind].setFocus()
+        self.retry_buttons[kind].hide(); self.retry_actions.pop(kind,None)
 
     def _backup(self):
-        self._run_task(
-            self.backup_button,
-            backup_service.create_backup,
-            lambda path: (self.refresh(), QMessageBox.information(self, "备份完成", f"备份已保存：\n{path}")),
-        )
+        self._run_task("backup","正在备份资料",backup_service.create_backup,
+                       lambda path:self._complete("backup",f"备份已保存\n{path}"),self._backup)
+
+    def _restore_selected(self):
+        item=self.backup_list.currentItem()
+        if item and item.data(Qt.ItemDataRole.UserRole): self._restore_path(item.data(Qt.ItemDataRole.UserRole))
 
     def _restore(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择备份", str(get_runtime_paths().backups), "证件管家备份 (*.zip)")
-        if not path:
-            return
-        result = QMessageBox.warning(
-            self, "恢复备份", "恢复会替换当前证件数据库和附件。恢复前会自动备份当前数据。\n是否继续？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-        )
-        if result != QMessageBox.StandardButton.Yes:
-            return
-        selected = Path(path)
+        path,_=QFileDialog.getOpenFileName(self,"选择备份",str(get_runtime_paths().backups),"证件管家备份 (*.zip)")
+        if path: self._restore_path(path)
 
+    def _restore_path(self,path):
+        if not confirm(self,"恢复所选备份",f"恢复“{Path(path).name}”将替换当前账户、证件及附件。\n先校验备份，再自动备份当前资料。成功后使用备份中的账户重新登录。","备份当前资料并恢复"):
+            return
         def done(previous):
-            QMessageBox.information(
-                self, "恢复完成", f"数据已恢复。恢复前数据已备份至：\n{previous.name}\n请使用备份中的账户重新登录。"
-            )
-            if self.on_restore:
-                self.on_restore()
-
-        self._run_task(self.restore_button, lambda: backup_service.restore_backup(_LocalArchive(selected)), done)
+            QMessageBox.information(self,"恢复完成",f"资料已恢复，请使用备份中的账户重新登录。\n操作前备份：{previous}")
+            if self.on_restore: self.on_restore()
+        self._run_task("restore","正在校验、备份并恢复",lambda:backup_service.restore_backup(_LocalArchive(path)),done,lambda:self._restore_path(path))
 
     def _export(self):
-        include_number = self.include_number.isChecked()
-        if include_number:
-            result = QMessageBox.warning(
-                self, "导出完整编号", "导出文件会包含完整证件编号。请确认保存位置安全。\n仍要继续吗？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            )
-            if result != QMessageBox.StandardButton.Yes:
-                return
-        self._run_task(
-            self.export_button,
-            lambda: data_service.save_csv_export(include_number),
-            lambda path: QMessageBox.information(self, "导出完成", f"清单已保存：\n{path}"),
-        )
+        self._export_with_number(self.include_number.isChecked())
 
-    def _open_export_folder(self):
-        path = get_runtime_paths().exports
-        path.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+    def _export_with_number(self,full,confirmed=False):
+        if full and not confirmed and not confirm(self,"导出完整编号","CSV将包含完整证件编号，请妥善保管。","导出完整清单"): return
+        self._run_task("export","正在导出清单",lambda:data_service.save_csv_export(full),
+                       lambda path:self._complete("export",f"CSV已保存\n{path}"),lambda:self._export_with_number(full,True))
 
     def _clear(self):
-        text, accepted = QInputDialog.getText(self, "清空个人数据", "请输入“清空”以确认。")
-        if not accepted or text != "清空":
-            return
-        self._run_task(
-            self.clear_button,
-            data_service.clear_personal_data,
-            lambda backup: (self.refresh(), QMessageBox.information(self, "已清空", f"清空前备份：{backup.name}")),
-        )
+        items=certificate_service.list_certificates(); custom=sum(not c["is_builtin"] for c in category_service.list_categories())
+        dialog=NativeDialog(self); dialog.setWindowTitle("清空个人资料"); dialog.setMinimumWidth(460)
+        layout=QVBoxLayout(dialog); layout.setContentsMargins(24,24,24,24); layout.setSpacing(16)
+        layout.addWidget(label("清空个人资料？","section"))
+        layout.addWidget(label(f"将删除{len(items)}份证件、{sum(i['attachment_count'] for i in items)}个附件、{custom}个自定义分类及导出文件。"))
+        layout.addWidget(label("先自动备份。账户、现存预设分类（包括已改名）、备份、日志和主题设置会保留。","muted"))
+        layout.addWidget(label("输入“清空”以确认","fieldLabel")); text=QLineEdit(); text.setPlaceholderText("清空"); layout.addWidget(text)
+        row=QHBoxLayout(); row.addStretch(); cancel=button("取消",dialog.reject); cancel.setDefault(True); row.addWidget(cancel)
+        submit=button("备份并清空",dialog.accept,"danger"); submit.setEnabled(False)
+        text.textChanged.connect(lambda value:submit.setEnabled(value=="清空")); row.addWidget(submit); layout.addLayout(row)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            self._run_task("clear","正在备份并清空资料",data_service.clear_personal_data,
+                           lambda path:self._complete("clear",f"个人资料已清空。\n操作前备份：{path}"),self._clear)
 
-    def _open_backup_folder(self):
-        path = get_runtime_paths().backups
-        path.mkdir(parents=True, exist_ok=True)
-        from PySide6.QtGui import QDesktopServices
-        from PySide6.QtCore import QUrl
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+    def _open_folder(self,path):
+        try:
+            path.mkdir(parents=True,exist_ok=True)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))): raise OSError("系统未能打开该目录。")
+        except OSError as error: QMessageBox.warning(self,"无法打开目录",str(error))

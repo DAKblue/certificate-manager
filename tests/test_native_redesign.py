@@ -1,0 +1,211 @@
+"""Native redesign checks with disposable data; no user's database is opened."""
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+from unittest.mock import patch
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtGui import QImage, QColor
+from PySide6.QtWidgets import QApplication, QPushButton, QLineEdit
+from app.db import initialize_database
+from app.runtime import configure_runtime
+from app.services import certificate_service, category_service, account_service, backup_service
+from desktop_ui.theme import ThemeManager
+from desktop_ui.widgets import BusyDialog
+from desktop_ui.pages import CategoryPage, ReminderPage, DataPage
+from desktop_ui.dialogs import CertificateDialog, CertificateDetailsDialog, LoginDialog
+from desktop_ui.window import MainWindow
+from desktop_ui.fonts import load_application_font
+
+
+class NativeRedesignTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        load_application_font(cls.app)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.paths = configure_runtime(self.directory.name)
+        initialize_database(database_path=self.paths.database)
+        self.theme = ThemeManager(self.app)
+        self.categories = category_service.list_categories()
+        self.widgets = []
+
+    def tearDown(self):
+        for widget in self.widgets:
+            widget.close(); widget.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.theme.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.directory.cleanup()
+
+    def keep(self, widget):
+        self.widgets.append(widget)
+        return widget
+
+    def record(self, days=12, remind=30):
+        return certificate_service.save_certificate(dict(
+            name="原生核验资料", category_id=str(self.categories[0]["id"]), certificate_type="演示类型",
+            number="SYNTHETIC-123456", issue_date="", expiry_kind="dated",
+            expiry_date=(date.today()+timedelta(days=days)).isoformat(), issuer="虚构机构",
+            reminder_enabled=True, remind_days=str(remind), remark="仅测试"))
+
+    def test_theme_is_persisted_only_under_runtime_root(self):
+        self.theme.set_mode("dark")
+        self.assertEqual(self.theme.path, self.paths.root / "ui-preferences.json")
+        self.assertIn('"dark"', self.theme.path.read_text())
+        with patch.object(Path, "write_text", side_effect=OSError("readonly")):
+            with self.assertRaises(OSError):
+                self.theme.set_mode("light")
+        self.assertEqual(self.theme.mode, "dark")
+
+    def test_category_management_is_truly_collapsed_and_exclusive(self):
+        page = self.keep(CategoryPage()); page.refresh(); page.show()
+        self.app.processEvents()
+        self.assertEqual(len(page.findChildren(QLineEdit)), 0)
+        page._toggle(self.categories[0]["id"])
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(len(page.findChildren(QLineEdit)), 1)
+        page._toggle(self.categories[1]["id"])
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(len(page.findChildren(QLineEdit)), 1)
+        page._toggle(self.categories[1]["id"])
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(len(page.findChildren(QLineEdit)), 0)
+        self.assertFalse(any(b.text() == "删除分类" for b in page.findChildren(QPushButton)))
+
+    def test_form_defaults_and_long_term_expiry(self):
+        dialog = self.keep(CertificateDialog(self.categories))
+        self.assertEqual(dialog.remind_days.value(), 30)
+        self.assertTrue(dialog.reminder_enabled.isChecked())
+        dialog.name_edit.setText("长期资料")
+        dialog.type_edit.setText("毕业证明")
+        dialog.expiry_kind.setCurrentIndex(dialog.expiry_kind.findData("no_expiry"))
+        dialog._save()
+        saved = certificate_service.get_certificate(dialog.saved_id)
+        self.assertIsNone(saved["expiry_date"])
+        self.assertFalse(saved["reminder_enabled"])
+        with patch("desktop_ui.dialogs.confirm") as discard:
+            dialog.close()
+        discard.assert_not_called()
+
+    def test_reminder_filters_use_each_records_own_threshold(self):
+        self.record(0); self.record(7); self.record(18, 10); self.record(-1)
+        page = self.keep(ReminderPage()); page.refresh()
+        self.assertEqual(page.table.rowCount(), 2)
+        page.days_filter.setCurrentIndex(page.days_filter.findData(0))
+        self.assertEqual(page.table.rowCount(), 1)
+        page.search.setText("不存在")
+        self.assertEqual(page.table.rowCount(), 0)
+        page._reset(); self.assertEqual(page.table.rowCount(), 2)
+
+    def test_attachment_immediate_add_duplicate_and_retry(self):
+        record_id = self.record()
+        image_path = self.paths.root / "synthetic.png"
+        picture = QImage(8, 8, QImage.Format.Format_RGB32); picture.fill(QColor("blue")); picture.save(str(image_path))
+        details = self.keep(CertificateDetailsDialog(record_id))
+        details._upload_paths([str(image_path)])
+        self.assertEqual(len(certificate_service.get_certificate(record_id)["attachments"]), 1)
+        details._upload_paths([str(image_path)])
+        self.assertEqual(len(certificate_service.get_certificate(record_id)["attachments"]), 1)
+        self.assertIn("未重复添加", details.feedback.text())
+        invalid = self.paths.root / "bad.png"; invalid.write_bytes(b"not an image")
+        details._upload_paths([str(invalid)])
+        self.assertTrue(details.pending_upload)
+        picture.save(str(invalid)); details._retry_upload()
+        self.assertEqual(len(certificate_service.get_certificate(record_id)["attachments"]), 2)
+        self.assertFalse(details.pending_upload)
+
+    def test_login_uses_real_account_service_and_inline_error(self):
+        account_service.create_account("sample", "Password123")
+        dialog = self.keep(LoginDialog())
+        dialog.username_edit.setText("sample"); dialog.password_edit.setText("wrong")
+        dialog._submit()
+        self.assertIn("不正确", dialog.error_label.text())
+        dialog.password_edit.setText("Password123"); dialog._submit()
+        self.assertEqual(dialog.username, "sample")
+
+    def test_data_jobs_and_restore_reauthentication(self):
+        account_service.create_account("sample", "Password123")
+        self.record()
+        restored = []
+        page = self.keep(DataPage(on_restore=lambda: restored.append(True)))
+        self.assertTrue(page.advanced.isHidden())
+        page._backup()
+        backups = list(self.paths.backups.glob("*.zip")); self.assertEqual(len(backups), 1)
+        page._export(); self.assertEqual(len(list(self.paths.exports.glob("*.csv"))), 1)
+        self.record(20)
+        with patch("desktop_ui.pages.QFileDialog.getOpenFileName", return_value=(str(backups[0]), "")), patch("desktop_ui.pages.confirm", return_value=True), patch("desktop_ui.pages.QMessageBox.information"):
+            page._restore()
+        self.assertTrue(restored)
+        self.assertEqual(len(certificate_service.list_certificates()), 1)
+
+    def test_all_pages_and_theme_changes_keep_same_runtime(self):
+        self.record()
+        window = self.keep(MainWindow("演示账户"))
+        for mode in ("light", "dark"):
+            self.theme.set_mode(mode)
+            for index in range(5):
+                window._navigate(index)
+                self.assertEqual(window.stack.currentIndex(), index)
+        self.assertEqual(self.theme.path.parent, self.paths.root)
+
+    def test_background_failure_is_reported(self):
+        def fail():
+            raise ValueError("模拟只读错误")
+        dialog = self.keep(BusyDialog(None, "核验", fail))
+        value, error = dialog.execute()
+        self.assertIsNone(value); self.assertEqual(error, "模拟只读错误")
+
+    def test_category_draft_survives_collapse_and_can_be_cancelled(self):
+        page = self.keep(CategoryPage()); page.refresh()
+        first, second = [item["id"] for item in self.categories[:2]]
+        page._toggle(first)
+        page.findChild(QLineEdit).setText("尚未保存的分类")
+        page._toggle(second)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        page._toggle(first)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(page.findChild(QLineEdit).text(), "尚未保存的分类")
+        self.assertTrue(page.has_drafts())
+        page._cancel_edit(first)
+        self.assertFalse(page.has_drafts())
+
+    def test_account_card_and_empty_list_survive_theme_and_resize(self):
+        window = self.keep(MainWindow("较长的演示账户名称")); window.show()
+        window._navigate(1)
+        for mode, width in (("light", 1320), ("dark", 1040)):
+            self.theme.set_mode(mode); window.resize(width, 850)
+            self.app.processEvents(); self.app.processEvents()
+            account = window.account_button
+            self.assertTrue(account.rect().contains(window.account_name.geometry()))
+            self.assertGreaterEqual(window.account_name.height(), window.account_name.fontMetrics().height())
+            self.assertLess(window.pages[1].container.height(), window.height() * .7)
+
+    def test_failed_backup_does_not_publish_partial_archive(self):
+        before = list(self.paths.backups.glob("*.zip"))
+        with patch("app.services.backup_service.zipfile.ZipFile.write", side_effect=OSError("full disk")):
+            with self.assertRaises(OSError):
+                backup_service.create_backup()
+        self.assertEqual(list(self.paths.backups.glob("*.zip")), before)
+
+    def test_issue_date_toggle_stays_in_place(self):
+        dialog = self.keep(CertificateDialog(self.categories)); dialog.show()
+        self.app.processEvents()
+        dialog.form_scroll.ensureWidgetVisible(dialog.issue_enabled)
+        self.app.processEvents()
+        position = dialog.issue_enabled.mapTo(dialog, dialog.issue_enabled.rect().center())
+        date_geometry = dialog.issue_date.geometry()
+        for enabled in (True, False, True, False):
+            dialog.issue_enabled.setChecked(enabled)
+            self.app.processEvents()
+            self.assertEqual(dialog.issue_enabled.mapTo(dialog, dialog.issue_enabled.rect().center()), position)
+            self.assertEqual(dialog.issue_date.geometry(), date_geometry)
+            self.assertEqual(dialog.issue_date.isEnabled(), enabled)
+
+
+if __name__ == "__main__":
+    unittest.main()

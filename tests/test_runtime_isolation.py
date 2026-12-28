@@ -100,8 +100,7 @@ class RuntimeIsolationTests(unittest.TestCase):
                 with patch.object(runtime.sys, "frozen", True, create=True):
                     with patch.object(runtime.sys, "executable", str(executable)):
                         with patch.dict(os.environ, {"LOCALAPPDATA": str(local_appdata)}):
-                            with patch("desktop_ui.app.logging.basicConfig"):
-                                paths, lock = _initialize_data()
+                            paths, lock, diagnostics = _initialize_data()
                 try:
                     self.assertEqual(paths.root, exe_dir.resolve())
                     self.assertTrue(paths.database.is_file())
@@ -111,6 +110,9 @@ class RuntimeIsolationTests(unittest.TestCase):
                     self.assertTrue(paths.backups.is_dir())
                     self.assertTrue(paths.exports.is_dir())
                     self.assertTrue(paths.logs.is_dir())
+                    self.assertTrue((paths.logs / "application.log").is_file())
+                    self.assertTrue((paths.logs / "crash.log").is_file())
+                    self.assertEqual(diagnostics.logs, exe_dir.resolve() / "logs")
                     with connect_db(paths.database) as connection:
                         category_count = connection.execute(
                             "SELECT COUNT(*) FROM categories"
@@ -121,6 +123,7 @@ class RuntimeIsolationTests(unittest.TestCase):
                     self.assertEqual(category_count, 5)
                     self.assertEqual(account_count, 0)
                 finally:
+                    diagnostics.close()
                     lock.unlock()
             finally:
                 os.chdir(old_cwd)

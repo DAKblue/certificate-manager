@@ -12,7 +12,13 @@
 | Flask | 旧版 Web 回归适配器测试 | 3.1.3 | BSD-3-Clause |
 | Nuitka | Windows EXE 构建工具 | 4.2.2 | AGPLv3；其官方 Runtime Library Exception 适用于符合条件的编译输出，不改变 Nuitka 编译器本身的许可证 |
 
-## 图标来源
+## 鸿蒙字体
+
+界面内置 HarmonyOS Sans SC 官方原始可变字库，约 19.66 MiB，未裁剪、转换或修改。来源记录保存在 `desktop_ui/assets/fonts/SOURCE.json`，许可原文保存在同目录 `LICENSE.txt`。应用通过 Qt 注册私有字体，不写入 Windows 字体目录。构建时包含字库及许可，并在发布目录 `licenses/HarmonyOS-Sans.txt` 附上许可。
+
+该字体适用随附的 HarmonyOS Sans Fonts License Agreement；项目 MIT License 不替代字体许可。
+
+## 图标来源说明
 
 `app.ico` 由 Codex 为本项目生成。项目发布者确认将该图标随本项目一并发布。
 

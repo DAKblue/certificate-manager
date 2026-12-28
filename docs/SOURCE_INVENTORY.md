@@ -8,6 +8,13 @@
 - desktop_ui/pages.py：总览、证件、提醒、分类和数据管理页面。
 - desktop_ui/dialogs.py：本机账户、证件编辑、详情及附件选择对话框。
 - desktop_ui/theme.py、icons.py：界面样式与程序图标。
+- desktop_ui/fonts.py：注册应用私有鸿蒙字体；不安装系统字体。
+- desktop_ui/materials.py：应用内背景模糊、共享材质绘制及内存中的菜单背景采样；不采集桌面或其他应用。
+- desktop_ui/assets/：官方原始 HarmonyOS Sans SC 字库、许可与来源，以及下拉箭头资源。
+- desktop_ui/widgets.py：共享控件、主题切换、系统窗口材料适配、集中确认与后台操作弹窗。
+- tools/render_native_preview.py：开发用的隔离原生界面渲染，不进入 EXE。
+- tools/check_packaged_startup.py：在项目 build 子目录启动发布 EXE 副本，核对 GUI、首次运行数据库及图片插件，并只关闭自身启动进程的窗口。
+- tests/test_native_redesign.py：主题路径、折叠分类、附件、提醒、认证和备份恢复的隔离核验。
 - app/runtime.py：发布 EXE 目录与源码项目目录的运行时路径解析；数据库、附件、备份、导出、日志和运行锁均定位到运行数据根目录；不使用 AppData 回退。
 - app/db.py：SQLite 数据库结构、连接与初始化。
 - app/services/：账户、证件、类别、附件、有效期、备份及数据服务。

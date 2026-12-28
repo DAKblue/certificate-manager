@@ -1,7 +1,8 @@
 """Small, code-drawn app icon; no external image assets are required."""
 
-from PySide6.QtCore import QRectF
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QRectF, Qt, QPointF
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPen, QPainterPath
+from PySide6.QtWidgets import QApplication
 
 
 def create_app_icon():
@@ -9,11 +10,95 @@ def create_app_icon():
     pixmap.fill(QColor("transparent"))
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QColor("#25877C"))
-    painter.setBrush(QColor("#25877C"))
+    painter.setPen(QColor("#0969E8"))
+    painter.setBrush(QColor("#0969E8"))
     painter.drawRoundedRect(QRectF(4, 4, 120, 120), 30, 30)
     painter.setPen(QColor("#FFFFFF"))
-    painter.setFont(QFont("Microsoft YaHei UI", 75, QFont.Weight.Bold))
+    painter.setFont(QFont(QApplication.font().family(), 75, QFont.Weight.Bold))
     painter.drawText(QRectF(10, 5, 108, 112), 0x84, "证")
+    painter.end()
+    return QIcon(pixmap)
+
+
+def line_icon(name, color="#637085"):
+    pixmap = QPixmap(48, 48)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(2, 2)
+    pen = QPen(QColor(color), 1.6)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    if name == "sun":
+        painter.drawEllipse(QRectF(8,8,8,8))
+        for x1,y1,x2,y2 in ((12,2,12,5),(12,19,12,22),(2,12,5,12),(19,12,22,12),(5,5,7,7),(17,17,19,19),(5,19,7,17),(17,7,19,5)):
+            painter.drawLine(x1,y1,x2,y2)
+    elif name == "moon":
+        path=QPainterPath(QPointF(17,3)); path.cubicTo(5,0,0,17,12,21)
+        path.cubicTo(17,23,21,18,22,14); path.cubicTo(14,18,8,9,17,3)
+        painter.drawPath(path)
+    elif name == "user":
+        painter.drawEllipse(QRectF(8,3,8,8)); painter.drawArc(QRectF(4,13,16,14),0,180*16)
+    elif name == "down":
+        painter.drawLine(6,9,12,15); painter.drawLine(12,15,18,9)
+    elif name == "eye":
+        path=QPainterPath(QPointF(2,12)); path.cubicTo(7,3,17,3,22,12)
+        path.cubicTo(17,21,7,21,2,12); painter.drawPath(path); painter.drawEllipse(QRectF(9,9,6,6))
+    elif name == "overview":
+        for x, y in ((4,4), (14,4), (4,14), (14,14)):
+            painter.drawRoundedRect(QRectF(x,y,6,6), 1.5,1.5)
+    elif name == "certificates":
+        painter.drawRoundedRect(QRectF(3,5,18,14), 2,2)
+        painter.drawEllipse(QRectF(6,8,4,4))
+        painter.drawLine(6,15,10,15)
+        painter.drawLine(14,10,18,10)
+        painter.drawLine(14,14,18,14)
+    elif name == "reminders":
+        path = QPainterPath(QPointF(5,17))
+        path.lineTo(7,14); path.lineTo(7,9)
+        path.cubicTo(7,2,17,2,17,9)
+        path.lineTo(17,14); path.lineTo(19,17); path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawArc(QRectF(10,17,4,4), 180*16,180*16)
+    elif name == "categories":
+        path = QPainterPath(QPointF(3,7)); path.lineTo(3,5); path.lineTo(10,5)
+        path.lineTo(12,7); path.lineTo(21,7); path.lineTo(21,19); path.lineTo(3,19); path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawLine(3,10,21,10)
+    elif name == "more":
+        painter.setBrush(QColor(color)); painter.setPen(Qt.PenStyle.NoPen)
+        for x in (5, 12, 19):
+            painter.drawEllipse(QPointF(x, 12), 1.5, 1.5)
+    elif name == "search":
+        painter.drawEllipse(QRectF(4, 3, 12, 12))
+        painter.drawLine(14, 14, 21, 21)
+    elif name == "calendar":
+        painter.drawRoundedRect(QRectF(4, 5, 16, 16), 2, 2)
+        painter.drawLine(4, 10, 20, 10)
+        painter.drawLine(8, 3, 8, 7); painter.drawLine(16, 3, 16, 7)
+        painter.drawLine(8, 15, 11, 18); painter.drawLine(11, 18, 17, 13)
+    elif name == "chevron":
+        painter.drawLine(9, 6, 15, 12); painter.drawLine(15, 12, 9, 18)
+    elif name == "education":
+        path = QPainterPath(QPointF(2, 9)); path.lineTo(12, 4)
+        path.lineTo(22, 9); path.lineTo(12, 14); path.closeSubpath()
+        painter.drawPath(path); painter.drawLine(6, 12, 6, 17)
+        painter.drawLine(6, 17, 12, 20); painter.drawLine(12, 20, 18, 17)
+        painter.drawLine(18, 17, 18, 12)
+    elif name == "transport":
+        painter.drawRoundedRect(QRectF(3, 9, 18, 9), 2, 2)
+        painter.drawLine(5, 9, 8, 4); painter.drawLine(8, 4, 16, 4); painter.drawLine(16, 4, 19, 9)
+        painter.drawLine(5, 18, 5, 20); painter.drawLine(19, 18, 19, 20)
+        painter.drawLine(6, 13, 8, 13); painter.drawLine(16, 13, 18, 13)
+    elif name == "award":
+        painter.drawEllipse(QRectF(6, 3, 12, 12))
+        painter.drawLine(7, 14, 5, 22); painter.drawLine(5, 22, 11, 18)
+        painter.drawLine(17, 14, 19, 22); painter.drawLine(19, 22, 13, 18)
+    else:
+        painter.drawRoundedRect(QRectF(4,4,16,6),2,2)
+        painter.drawRoundedRect(QRectF(4,14,16,6),2,2)
+        painter.drawPoint(17,7); painter.drawPoint(17,17)
     painter.end()
     return QIcon(pixmap)

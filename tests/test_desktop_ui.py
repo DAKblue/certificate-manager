@@ -1,6 +1,8 @@
 """Focused tests for native UI calculations that are not covered by web-flow tests."""
 
 import os
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -9,12 +11,23 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from desktop_ui.pages import CertificatePage, DashboardPage
+from desktop_ui.theme import ThemeManager
+from app.runtime import configure_runtime
+from app.db import initialize_database
 
 
 class DashboardPageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
+        cls.directory = tempfile.TemporaryDirectory()
+        paths = configure_runtime(Path(cls.directory.name))
+        initialize_database(database_path=paths.database)
+        cls.theme = ThemeManager(cls.application)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
 
     def test_upcoming_metric_excludes_expired_and_includes_day_90(self):
         items = [
@@ -69,12 +82,13 @@ class DashboardPageTests(unittest.TestCase):
                 "attachment_count": 2,
             },
         ]
+        for index, item in enumerate(items):
+            item.update(id=index + 1, masked_number="****1234", certificate_type="证件")
         with patch("desktop_ui.pages.certificate_service.list_certificates", return_value=items):
             page = DashboardPage()
             page.refresh()
 
         self.assertEqual([label.text() for label in page.metric_values], ["5", "2", "1", "3"])
-        self.assertEqual(page.upcoming_count.text(), "2 项")
         self.assertEqual(page.table.rowCount(), 2)
         page.close()
 
@@ -92,6 +106,9 @@ class DashboardPageTests(unittest.TestCase):
                 "status_label": "正常",
                 "remaining_days": 90,
                 "attachment_count": 0,
+                "masked_number": "AB-****",
+                "expiry_kind": "dated",
+                "status": "normal",
             }
         ]
         with patch("desktop_ui.pages.certificate_service.list_certificates", return_value=items):
@@ -101,7 +118,7 @@ class DashboardPageTests(unittest.TestCase):
                 page.search.setText("住建局")
 
         self.assertEqual(page.table.rowCount(), 1)
-        self.assertEqual(page.count_label.text(), "1 条证件")
+        self.assertTrue(page.count_label.text().startswith("1 条证件"))
         page.close()
 
 

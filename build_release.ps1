@@ -10,9 +10,16 @@ if (-not (Test-Path -LiteralPath $deploy)) {
 }
 
 $env:VIRTUAL_ENV = (Resolve-Path -LiteralPath $venv).Path
-$env:NUITKA_CACHE_DIR = Join-Path $env:TEMP 'nuitka-short-cache'
+$env:NUITKA_CACHE_DIR = Join-Path $projectRoot 'build\nuitka-cache'
+$buildTemp = Join-Path $projectRoot 'build\temp'
+New-Item -ItemType Directory -Path $buildTemp -Force | Out-Null
+$env:TEMP = $buildTemp
+$env:TMP = $buildTemp
 $dist = Join-Path $projectRoot 'dist'
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
+$licenseDir = Join-Path $dist 'licenses'
+New-Item -ItemType Directory -Path $licenseDir -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $projectRoot 'desktop_ui\assets\fonts\LICENSE.txt') -Destination (Join-Path $licenseDir 'HarmonyOS-Sans.txt')
 
 try {
     & $deploy --config-file $spec
@@ -24,6 +31,8 @@ finally {
     if (Test-Path -LiteralPath $spec) {
         $specText = [System.IO.File]::ReadAllText($spec)
         $specText = [regex]::Replace($specText, '(?m)^python_path\s*=.*$', 'python_path =')
+        $specText = [regex]::Replace($specText, '(?m)[ \t]+(?=\r?$)', '')
+        $specText = $specText.TrimEnd() + "`n"
         [System.IO.File]::WriteAllText($spec, $specText, [System.Text.UTF8Encoding]::new($false))
     }
 }
