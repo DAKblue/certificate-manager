@@ -1,45 +1,43 @@
-# 源码与项目文件清单
+# 源码与项目文件清单（V1.0）
 
-## 桌面程序源码
+## 纯桌面应用原创源码（30 个 `.py` 文件）
 
-- desktop_main.py：桌面应用入口。
-- desktop_ui/app.py：Qt 应用初始化、EXE 同目录数据路径、同目录单实例锁和登录循环。
-- desktop_ui/window.py：主窗口和页面导航。
-- desktop_ui/pages.py：总览、证件、提醒、分类和数据管理页面。
-- desktop_ui/dialogs.py：本机账户、证件编辑、详情及附件选择对话框。
-- desktop_ui/theme.py、icons.py：界面样式与程序图标。
-- desktop_ui/fonts.py：注册应用私有鸿蒙字体；不安装系统字体。
-- desktop_ui/materials.py：应用内背景模糊、共享材质绘制及内存中的菜单背景采样；不采集桌面或其他应用。
-- desktop_ui/assets/：官方原始 HarmonyOS Sans SC 字库、许可与来源，以及下拉箭头资源。
-- desktop_ui/widgets.py：共享控件、主题切换、系统窗口材料适配、集中确认与后台操作弹窗。
-- tools/render_native_preview.py：开发用的隔离原生界面渲染，不进入 EXE。
-- tools/check_packaged_startup.py：在项目 build 子目录启动发布 EXE 副本，核对 GUI、首次运行数据库及图片插件，并只关闭自身启动进程的窗口。
-- tests/test_native_redesign.py：主题路径、折叠分类、附件、提醒、认证和备份恢复的隔离核验。
-- app/runtime.py：发布 EXE 目录与源码项目目录的运行时路径解析；数据库、附件、备份、导出、日志和运行锁均定位到运行数据根目录；不使用 AppData 回退。
-- app/db.py：SQLite 数据库结构、连接与初始化。
-- app/services/：账户、证件、类别、附件、有效期、备份及数据服务。
-- config.py：历史 Web 测试适配器的路径和限制配置；桌面 EXE 不用其项目 instance 路径。
-- run.py：桌面开发入口。
+### 启动与配置
+- `desktop_main.py`：Windows 桌面应用打包入口。
+- `run.py`：源码开发快捷启动入口。
+- `config.py`：附件大小、数量上限与数据库结构版本常量。
 
-## 打包与依赖
+### 核心数据与业务服务层（`app/`）
+- `app/__init__.py`：包初始化文件。
+- `app/version.py`：软件全称（`证件管家本地电子证件管理系统`）、简称、版本号（`V1.0` / `1.0.0`）与版权元数据。
+- `app/runtime.py`：便携单目录路径解析（`app.db`、`attachments/`、`backups/`、`exports/`、`logs/`），不回退 AppData。
+- `app/db.py`：SQLite 数据库连接、五张核心表定义、外键与 CHECK 约束及自动无损列迁移。
+- `app/services/account_service.py`：本机账户初始化、登录认证与失败节流、密码修改、锁屏与旧库加密平滑迁移。
+- `app/services/crypto_service.py`：PBKDF2-HMAC-SHA256 + AES-256-GCM 信封加密、会话密钥管理、字段与附件字节加解密。
+- `app/services/certificate_service.py`：证件增删改查、持有人维度查询、敏感字段透明加解密、软删除回收站（恢复/彻底销毁/清空）。
+- `app/services/category_service.py`：预设与自定义分类管理、改名、带证件转移删除。
+- `app/services/attachment_service.py`：附件魔数校验、内容去重、AES-256-GCM 密文落盘与内存解密读取。
+- `app/services/expiry_service.py`：证件有效期状态机与剩余天数/提醒状态计算。
+- `app/services/template_service.py`：8 类中国常用证件快捷模板库与智能分类匹配。
+- `app/services/watermark_service.py`：纯 Qt 倾斜平铺防盗水印算法、黑白复印件转换、A4 单/双面拼版与 PNG/PDF 原子导出。
+- `app/services/backup_service.py`：`sqlite3.backup()` 在线热备、ZIP 安全校验（路径遍历/符号链接/大小限制/外键与附件完整性）及事务回滚恢复。
+- `app/services/data_service.py`：含持有人列的脱敏 CSV 导出（防公式注入）与带预备份的数据清空。
 
-- pysidedeploy.spec：PySide6/Nuitka 单文件 GUI 打包配置，不绑定开发机 Python 路径。
-- build_release.ps1：使用当前项目虚拟环境构建；运行中保护旧 EXE，并把修正版暂存。
-- promote_release.ps1：确认应用已退出后，原子替换发布 EXE。
-- pyproject.toml：桌面发布需包含的 Python 文件清单。
-- requirements.txt：PySide6 和业务运行依赖。
-- requirements-dev.txt：历史 Web 回归测试和打包工具依赖。
-- app.ico：由 Codex 为本项目生成的程序图标；来源说明见 docs/THIRD_PARTY_NOTICES.md。
-- dist\证件管家.exe：当前发布路径；运行后的用户数据与该 EXE 同目录。
+### 原生桌面表现层（`desktop_ui/`）
+- `desktop_ui/__init__.py`：界面包初始化。
+- `desktop_ui/app.py`：Qt 生命周期、同目录单实例锁、全局异常处理与登录-主窗会话循环。
+- `desktop_ui/window.py`：主窗口框架、侧栏导航、主题切换、全局快捷键（`Ctrl+N` / `Ctrl+F` / `Ctrl+L`）、系统托盘与到期气泡通知。
+- `desktop_ui/pages.py`：总览（含顶部过期警示条）、我的证件（筛选/排序/右键菜单/回收站入口）、到期提醒、证件分类与数据管理五大页面。
+- `desktop_ui/dialogs.py`：登录与首次初始化、修改密码、关于软件、添加/编辑证件（含模板与同步附件）、证件详情（分段胶囊/缩略图/灯箱预览）、回收站管理弹窗。
+- `desktop_ui/watermark_dialog.py`：防盗水印与 A4 拼版所见即所得预览与导出弹窗、纯内存图像解码器。
+- `desktop_ui/widgets.py`：防闪白 `NativeDialog`、DWM 窗口材质适配、非原生主题安全文件选择器、`ClipboardGuard` 剪贴板自动清理、轻量 `Toast`、后台线程 `BusyDialog` 与自定义控件集。
+- `desktop_ui/theme.py`：银白/石墨双主题语义调色板、精致字号阶梯与样式表持久化。
+- `desktop_ui/materials.py`：应用内柔和氛围背景与浮层磨砂材质绘制。
+- `desktop_ui/icons.py`：矢量应用图标、功能线性图标与分类语义图标映射。
+- `desktop_ui/fonts.py`：进程内私有加载 HarmonyOS Sans SC 字体。
+- `desktop_ui/diagnostics.py`：日志轮转、Qt 消息捕获、线程异常与崩溃辅助堆栈记录。
 
-## 历史兼容和测试
-
-app/web.py、app/routes/、app/templates/、app/static/ 保留作历史 Flask 回归适配及旧界面源码，不由桌面入口加载，也不在当前 Qt 发布清单中。适配器显式绑定自己的测试路径。tests/ 包含业务回归和便携 EXE 路径隔离测试；历史兼容代码不会在普通桌面使用中启动。
-
-## 项目文档
-
-docs/PRODUCT_SPEC.md 为产品需求基线；docs/BACKEND_DESIGN.md 描述桌面底层结构；docs/USER_GUIDE.md 为桌面版操作说明；docs/DEVELOPMENT_PLAN.md 为阶段规划；docs/STARTUP_ISOLATION_AUDIT.md 记录数据路径审计；docs/REGISTRATION_REVIEW.md 为软著材料核对提示。
-
-## 不属于源码提交的运行数据
-
-dist/ 中的 EXE 运行后会在 EXE 同目录创建 app.db、attachments、backups、exports 和 logs；源码运行会在项目根目录创建同类数据。instance/ 保留着旧 Flask 适配器数据，不属于当前桌面 EXE 数据且不会被其读取；.venv/ 含开发环境；构建缓存和 __pycache__/ 属于开发产物。整理源码或软著材料前应排除真实账户资料、证件附件和备份。
+## 测试与工程工具（不打入正式 EXE）
+- `tests/`：`test_app.py`、`test_crypto_and_watermark.py`、`test_sprint1b_features.py`、`test_desktop_ui.py`、`test_native_redesign.py`、`test_diagnostics.py`、`test_runtime_isolation.py`（共 56 项自动化测试）。
+- `tools/`：`render_native_preview.py`（双主题原生截图渲染）、`generate_copyright_materials.py`（软著申报材料生成）、`check_packaged_startup.py`（打包后 EXE 启动验收）等。
+- 打包配置：`pyproject.toml`、`pysidedeploy.spec`、`build_release.ps1`、`promote_release.ps1`、`requirements.txt`、`requirements-dev.txt`。
