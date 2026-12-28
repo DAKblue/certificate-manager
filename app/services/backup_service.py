@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 import config
+from ..db import connect_db, _ensure_schema_columns
+from . import crypto_service
 from ..runtime import get_runtime_paths
 
 
@@ -192,6 +194,8 @@ def restore_backup(uploaded_file):
         finally:
             check.close()
 
+        with connect_db(staged_db) as staged:
+            _ensure_schema_columns(staged)
         current_backup = create_backup("before-restore")
         old_db = instance / ("app-old-" + restore_id + ".db")
         old_attachments = instance / ("attachments-old-" + restore_id)
@@ -236,6 +240,7 @@ def restore_backup(uploaded_file):
                 pass
         if old_attachments.exists():
             shutil.rmtree(old_attachments, ignore_errors=True)
+        crypto_service.clear_session_key()
         return current_backup
 
 

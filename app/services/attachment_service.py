@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import config
+from . import crypto_service
 from ..db import connect_db
 from ..runtime import get_runtime_paths
 
@@ -60,14 +61,20 @@ def _matches_file_signature(extension, header):
     return False
 
 
-def _file_digest(stream):
-    digest = hashlib.sha256()
-    while chunk := stream.read(65536):
-        digest.update(chunk)
-    return digest.digest()
+def read_attachment_bytes(attachment_id) -> tuple[dict, bytes]:
+    item = get_attachment(attachment_id)
+    if not item:
+        raise ValueError("附件记录已不存在。")
+    root = get_runtime_paths().attachments.resolve()
+    path = (root / item["relative_path"]).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("附件文件不存在或路径无效。")
+    data = path.read_bytes()
+    item["encrypted"] = crypto_service.is_encrypted_bytes(data)
+    return item, crypto_service.decrypt_bytes(data)
 
 
-def _is_duplicate(connection, certificate_id, name, size, root, stream):
+def _is_duplicate(connection, certificate_id, name, size, root, data):
     matches = connection.execute(
         """SELECT relative_path FROM attachments
            WHERE certificate_id = ? AND original_name = ? AND size_bytes = ?""",
@@ -75,14 +82,13 @@ def _is_duplicate(connection, certificate_id, name, size, root, stream):
     ).fetchall()
     if not matches:
         return False
-    digest = _file_digest(stream)
-    stream.seek(0)
+    digest = hashlib.sha256(data).digest()
     for row in matches:
         candidate = (root / row["relative_path"]).resolve()
         if candidate.is_relative_to(root) and candidate.is_file():
-            with candidate.open("rb") as existing:
-                if digest == _file_digest(existing):
-                    return True
+            existing = crypto_service.decrypt_bytes(candidate.read_bytes())
+            if digest == hashlib.sha256(existing).digest():
+                return True
     return False
 
 
@@ -105,8 +111,10 @@ def save_upload(certificate_id, uploaded_file):
         raise ValueError("附件内容为空。")
     if size > config.MAX_ATTACHMENT_BYTES:
         raise ValueError("单个附件不能超过10 MB。")
-    header = stream.read(16)
-    stream.seek(0)
+    data = stream.read(size + 1)
+    if len(data) != size:
+        raise ValueError("附件大小发生变化，请重新添加。")
+    header = data[:16]
     if not _matches_file_signature(extension, header):
         raise ValueError("文件内容与扩展名不匹配。")
 
@@ -124,7 +132,7 @@ def save_upload(certificate_id, uploaded_file):
             ).fetchone()
             if not certificate:
                 raise ValueError("证件记录不存在。")
-            if _is_duplicate(connection, certificate_id, original_name, size, root, stream):
+            if _is_duplicate(connection, certificate_id, original_name, size, root, data):
                 return False
             count = connection.execute(
                 "SELECT COUNT(*) FROM attachments WHERE certificate_id = ?",
@@ -132,7 +140,8 @@ def save_upload(certificate_id, uploaded_file):
             ).fetchone()[0]
             if count >= config.MAX_ATTACHMENTS_PER_CERTIFICATE:
                 raise ValueError("每条证件最多添加5个附件。")
-            uploaded_file.save(destination)
+            with crypto_service.writing(connection):
+                destination.write_bytes(crypto_service.encrypt_bytes(data))
             connection.execute(
                 """
                 INSERT INTO attachments(

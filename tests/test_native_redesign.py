@@ -177,6 +177,7 @@ class NativeRedesignTests(unittest.TestCase):
         with patch("desktop_ui.pages.choose_open_file", return_value=str(backups[0])), patch("desktop_ui.pages.confirm", return_value=True), patch("desktop_ui.pages.QMessageBox.information"):
             page._restore()
         self.assertTrue(restored)
+        self.assertIsNotNone(account_service.authenticate("sample", "Password123"))
         self.assertEqual(len(certificate_service.list_certificates()), 1)
 
     def test_all_pages_and_theme_changes_keep_same_runtime(self):

@@ -175,7 +175,9 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(item["name"], "测试护照")
         self.assertEqual(item["attachment_count"], 1)
         path, = self.paths.attachments.iterdir()
-        self.assertEqual(path.read_bytes(), b"%PDF-1.4")
+        self.assertTrue(path.read_bytes().startswith(b"CMENC1\x00\x00"))
+        record, = attachments.list_for_certificate(item["id"])
+        self.assertEqual(attachments.read_attachment_bytes(record["id"])[1], b"%PDF-1.4")
 
     def test_restore_rejects_traversal_and_symlinks_before_replacement(self):
         key = self.add_certificate()

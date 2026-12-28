@@ -16,6 +16,7 @@ files = [
   "desktop_ui/theme.py",
   "desktop_ui/window.py",
   "desktop_ui/widgets.py",
+  "desktop_ui/watermark_dialog.py",
   "desktop_ui/materials.py",
   "config.py",
   "app/__init__.py",
@@ -29,5 +30,7 @@ files = [
   "app/services/category_service.py",
   "app/services/certificate_service.py",
   "app/services/data_service.py",
+  "app/services/crypto_service.py",
+  "app/services/watermark_service.py",
   "app/services/expiry_service.py",
 ]

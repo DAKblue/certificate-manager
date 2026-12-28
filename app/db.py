@@ -92,6 +92,16 @@ def connect_db(path=None):
         connection.close()
 
 
+def _ensure_schema_columns(connection):
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(local_account)")}
+    for name, declaration in (
+        ("key_salt", "TEXT"), ("wrapped_dek", "TEXT"),
+        ("encryption_version", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE local_account ADD COLUMN {name} {declaration}")
+
+
 def initialize_database(*, database_path=None, schema_version=None):
     """Initialize the SQLite schema in the selected runtime directory."""
     database_path = database_path or get_runtime_paths().database
@@ -99,6 +109,8 @@ def initialize_database(*, database_path=None, schema_version=None):
 
     with connect_db(database_path) as connection:
         connection.executescript(SCHEMA)
+        connection.execute('BEGIN IMMEDIATE')
+        _ensure_schema_columns(connection)
         current_version = connection.execute(
             "SELECT value FROM app_meta WHERE key = 'schema_version'"
         ).fetchone()

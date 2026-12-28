@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ..db import connect_db
 from ..runtime import get_runtime_paths
+from . import crypto_service
 from .expiry_service import calculate_expiry
 
 
@@ -76,6 +77,8 @@ def _validate_form(form):
 
 def _decorate(row):
     item = dict(row)
+    for field in ("number", "remark"):
+        item[field] = crypto_service.decrypt_text(item[field])
     item.update(
         calculate_expiry(
             item["expiry_kind"],
@@ -137,6 +140,14 @@ def save_certificate(form, certificate_id=None):
     data = _validate_form(form)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        with crypto_service.writing(connection):
+            for field in ("number", "remark"):
+                value = data[field]
+                if value and value.startswith(crypto_service.PREFIX):
+                    data[field] = crypto_service.encrypt_field(value, crypto_service.get_session_key())
+                else:
+                    data[field] = crypto_service.encrypt_text(value)
         category = connection.execute(
             "SELECT id FROM categories WHERE id = ?", (data["category_id"],)
         ).fetchone()

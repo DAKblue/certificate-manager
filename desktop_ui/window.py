@@ -5,7 +5,9 @@ from PySide6.QtCore import Qt, QSize, QTimer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
                              QStackedWidget, QScrollArea, QButtonGroup, QMenu)
 from app.version import APP_SHORT_NAME, APP_VERSION
-from .dialogs import AboutDialog
+from PySide6.QtGui import QKeySequence, QShortcut
+from app.services import account_service
+from .dialogs import AboutDialog, ChangePasswordDialog
 from .pages import DashboardPage, CertificatePage, ReminderPage, CategoryPage, DataPage
 from .widgets import GlassFrame, ThemeSwitch, ElidedLabel, label, button, confirm, native_material, RoundedMenu, prepare_window
 from .materials import AmbientCanvas
@@ -21,6 +23,8 @@ class MainWindow(QMainWindow):
     def __init__(self, username):
         super().__init__()
         self._session_exit = False
+        self.lock_shortcut = QShortcut(QKeySequence("Ctrl+L"), self)
+        self.lock_shortcut.activated.connect(self._relaunch_for_login)
         self.setWindowTitle(f"{APP_SHORT_NAME} {APP_VERSION}")
         self.setWindowIcon(create_app_icon())
         self.setMinimumSize(1040, 680)
@@ -130,11 +134,18 @@ class MainWindow(QMainWindow):
         title = menu.addAction(self.username); title.setEnabled(False)
         menu.addSeparator()
         menu.addAction("数据管理", lambda: self._navigate(4))
+        menu.addAction("修改密码", self._change_password)
+        menu.addAction("锁定应用 (Ctrl+L)", self._relaunch_for_login)
         menu.addAction("关于软件", self._show_about)
         menu.addSeparator(); menu.addAction("退出登录", self._logout)
         anchor = self.account_button.mapToGlobal(self.account_button.rect().topLeft())
         anchor.setY(anchor.y()-menu.sizeHint().height()-8)
         menu.exec(anchor); self.account_button.setFocus()
+
+    def _change_password(self):
+        dialog = ChangePasswordDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _show_about(self):
         dialog = AboutDialog(self)
@@ -155,8 +166,11 @@ class MainWindow(QMainWindow):
         if not self._session_exit and self._has_drafts():
             if not confirm(self, "放弃未保存修改？", "分类草稿尚未保存，关闭程序会放弃这些修改。", "放弃并关闭", True):
                 event.ignore(); return
+        account_service.lock_session()
         event.accept()
 
     def _relaunch_for_login(self):
         self._session_exit = True
+        self.hide()
+        account_service.lock_session()
         QApplication.exit(self.RELAUNCH_FOR_LOGIN)

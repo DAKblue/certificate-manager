@@ -5,9 +5,10 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QUrl, Signal, QSize, QRectF
+from PySide6.QtCore import QTemporaryFile, QDate, Qt, QUrl, Signal, QSize, QRectF
 from PySide6.QtGui import QDesktopServices, QImageReader, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -36,6 +37,7 @@ from app.services import account_service, attachment_service, certificate_servic
 from .widgets import choose_open_files, NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
 from .icons import create_app_icon, line_icon
 from .theme import theme
+from .watermark_dialog import WatermarkExportDialog, decode_image
 
 
 class AboutDialog(NativeDialog):
@@ -119,7 +121,7 @@ class LoginDialog(NativeDialog):
         self.submit_button = button("创建账户并进入" if setup else "登录", self._submit, "primary")
         self.submit_button.setDefault(True)
         layout.addWidget(self.submit_button)
-        layout.addWidget(label("本机账户 · 数据保存在程序所在文件夹\n资料文件与备份未加密，请妥善保管。", "muted"))
+        layout.addWidget(label("本机账户 · 数据保存在程序所在文件夹\n编号、备注和新增附件加密保存，请妥善保管密码与备份。", "muted"))
         self.username_edit.setFocus()
 
     def _password_icons(self):
@@ -167,6 +169,60 @@ class LoginDialog(NativeDialog):
         self.password_edit.clear()
         if self.confirm_edit: self.confirm_edit.clear()
         self.accept()
+
+
+class ChangePasswordDialog(NativeDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("修改密码")
+        self.setMinimumWidth(450)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(14)
+        layout.addWidget(label("修改本机账户密码", "heading"))
+        layout.addWidget(label("修改前创建的备份仍需使用当时的密码登录。", "muted"))
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.current_edit, self.new_edit, self.confirm_edit = QLineEdit(), QLineEdit(), QLineEdit()
+        self.new_edit.setPlaceholderText("至少 8 个字符")
+        for title, field in (("当前密码", self.current_edit), ("新密码", self.new_edit),
+                             ("确认新密码", self.confirm_edit)):
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+            action = field.addAction(line_icon("eye", theme().colors["muted"]),
+                                     QLineEdit.ActionPosition.TrailingPosition)
+            action.setCheckable(True)
+            action.setText("显示密码")
+            action.toggled.connect(lambda visible, f=field, a=action:
+                                   LoginDialog._toggle_password(self, f, a, visible))
+            form.addRow(title, field)
+        self.error_label = label("", "error")
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(button("取消", self.reject))
+        submit = button("修改密码", self._submit, "primary")
+        submit.setDefault(True)
+        actions.addWidget(submit)
+        layout.addLayout(actions)
+
+    def _submit(self):
+        current, new = self.current_edit.text(), self.new_edit.text()
+        if new != self.confirm_edit.text():
+            error = "两次输入的新密码不一致。"
+        else:
+            _, error = BusyDialog(self, "正在修改密码",
+                                  lambda: account_service.change_password(current, new)).execute()
+        if error:
+            self.error_label.setText(error)
+            self.error_label.show()
+            return
+        self.accept()
+
+    def done(self, result):
+        for field in (self.current_edit, self.new_edit, self.confirm_edit):
+            field.clear()
+        super().done(result)
 
 
 class CertificateDialog(NativeDialog):
@@ -458,7 +514,10 @@ class CertificateDetailsDialog(NativeDialog):
         self.attachments.files_dropped.connect(self._upload_paths); self.attachments.itemDoubleClicked.connect(lambda item:self._open())
         self.attachments.itemSelectionChanged.connect(self._selection_changed); attachment_layout.addWidget(self.attachments,1)
         actions=QHBoxLayout(); self.open_button=button("查看附件",self._open); self.delete_button=button("删除附件",self._delete,"danger")
-        actions.addWidget(self.open_button); actions.addStretch(); actions.addWidget(self.delete_button); attachment_layout.addLayout(actions)
+        self.watermark_button = button("制作水印复印件 / A4 拼版", self._watermark)
+        actions.addWidget(self.open_button)
+        actions.addWidget(self.watermark_button)
+        actions.addStretch(); actions.addWidget(self.delete_button); attachment_layout.addLayout(actions)
         self.sections.addWidget(attachments_page)
         self.image_page=QWidget(); self.image_layout=QVBoxLayout(self.image_page); self.image_layout.setContentsMargins(0,0,0,0)
         self.sections.addWidget(self.image_page)
@@ -528,6 +587,8 @@ class CertificateDetailsDialog(NativeDialog):
             if item["id"] == selected_id: self.attachments.setCurrentItem(row)
         self.attachments.verticalScrollBar().setValue(scroll_position)
         self.tabs.setTabText(1, f"电子附件 · {len(certificate['attachments'])}")
+        self.images = [a for a in certificate["attachments"] if a["media_type"].startswith("image/")]
+        self.watermark_button.setEnabled(bool(self.images))
         self.upload_button.setEnabled(len(certificate["attachments"]) < 5)
         if not certificate["attachments"]:
             empty = QListWidgetItem("暂无电子附件 · 点击右上方按钮，选完文件即可添加")
@@ -599,32 +660,46 @@ class CertificateDetailsDialog(NativeDialog):
         self.feedback.setText("\n".join(messages))
         self.retry_button.setVisible(bool(failed))
 
+    def _watermark(self):
+        dialog = WatermarkExportDialog(self.images, self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def _open(self):
         attachment_id = self._selected_id()
         if attachment_id is None:
             QMessageBox.information(self, "选择附件", "请先选择一项附件。")
             return
-        attachment = attachment_service.get_attachment(attachment_id)
-        if not attachment:
-            QMessageBox.warning(self, "无法打开", "附件记录已不存在。")
-            self.refresh()
-            return
-        root = get_runtime_paths().attachments.resolve()
-        path = (root / attachment["relative_path"]).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
-            QMessageBox.warning(self, "无法打开", "附件文件不存在或路径无效。")
+        try:
+            attachment, data = attachment_service.read_attachment_bytes(attachment_id)
+            if attachment["media_type"].startswith("image/"):
+                image = decode_image(data, QSize(1600, 1200))
+            elif attachment["media_type"] == "application/pdf" and data.startswith(b"%PDF-"):
+                paths = get_runtime_paths()
+                path = (paths.attachments / attachment["relative_path"]).resolve()
+                if attachment["encrypted"]:
+                    temporary = QTemporaryFile(str(paths.root / "view-XXXXXX.pdf"), QApplication.instance())
+                    if not temporary.open():
+                        raise OSError(temporary.errorString())
+                    QApplication.instance().aboutToQuit.connect(temporary.remove)
+                    if temporary.write(data) != len(data) or not temporary.flush():
+                        temporary.remove()
+                        raise OSError("无法暂存 PDF。")
+                    temporary.close()
+                    path = Path(temporary.fileName())
+                elif path.suffix.lower() != ".pdf" or not path.is_relative_to(paths.attachments.resolve()):
+                    raise ValueError("附件路径无效。")
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                    if attachment["encrypted"]:
+                        temporary.remove()
+                    raise OSError("系统未能打开文件，请检查是否已安装 PDF 查看器。")
+                return
+            else:
+                raise ValueError("附件类型或内容无效。")
+        except (ValueError, OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "无法打开", str(error))
             return
         if attachment["media_type"].startswith("image/"):
-            reader = QImageReader(str(path))
-            reader.setAutoTransform(True)
-            reader.setAllocationLimit(64)
-            size = reader.size()
-            if size.isValid():
-                reader.setScaledSize(size.scaled(QSize(1600, 1200), Qt.AspectRatioMode.KeepAspectRatio))
-            image = reader.read()
-            if image.isNull():
-                QMessageBox.warning(self, "无法预览", "图片无法解码，可能已损坏或尺寸过大。")
-                return
             while self.image_layout.count():
                 item=self.image_layout.takeAt(0)
                 if item.widget(): item.widget().deleteLater()
@@ -633,8 +708,6 @@ class CertificateDetailsDialog(NativeDialog):
             back=button("返回附件",lambda:self.sections.setCurrentIndex(1))
             self.image_layout.addWidget(back); self.sections.setCurrentIndex(2); back.setFocus()
             return
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-            QMessageBox.warning(self, "无法打开", "系统未能打开文件，请检查是否已安装对应文件查看器。")
 
     def _delete(self):
         attachment_id = self._selected_id()
