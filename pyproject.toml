@@ -33,4 +33,5 @@ files = [
   "app/services/crypto_service.py",
   "app/services/watermark_service.py",
   "app/services/expiry_service.py",
+  "app/services/template_service.py",
 ]

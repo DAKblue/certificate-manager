@@ -93,6 +93,12 @@ def connect_db(path=None):
 
 
 def _ensure_schema_columns(connection):
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(certificates)")}
+    if "holder_name" not in columns:
+        connection.execute("ALTER TABLE certificates ADD COLUMN holder_name TEXT NOT NULL DEFAULT '本人'")
+    if "deleted_at" not in columns:
+        connection.execute("ALTER TABLE certificates ADD COLUMN deleted_at TEXT")
+
     columns = {row[1] for row in connection.execute("PRAGMA table_info(local_account)")}
     for name, declaration in (
         ("key_salt", "TEXT"), ("wrapped_dek", "TEXT"),

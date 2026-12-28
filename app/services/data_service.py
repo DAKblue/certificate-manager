@@ -23,7 +23,7 @@ def export_csv(include_number=False):
     writer = csv.writer(output)
     writer.writerow(
         [
-            "证件名称", "类别", "类型", "证件编号", "签发日期",
+            "证件名称", "持有人", "类别", "类型", "证件编号", "签发日期",
             "有效期类型", "有效期至", "签发机构", "状态", "剩余天数", "备注",
         ]
     )
@@ -36,6 +36,7 @@ def export_csv(include_number=False):
         writer.writerow(
             [
                 _csv_safe(item["name"]),
+                _csv_safe(item["holder_name"]),
                 _csv_safe(item["category_name"]),
                 _csv_safe(item["certificate_type"]),
                 _csv_safe(item["number"] if include_number else item["masked_number"]),

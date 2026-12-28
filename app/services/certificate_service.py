@@ -62,6 +62,7 @@ def _validate_form(form):
     reminder_enabled = bool(form.get("reminder_enabled")) and expiry_kind == "dated"
     return {
         "name": name,
+        "holder_name": _text(form.get("holder_name"), "持有人", 40) or "本人",
         "category_id": category_id,
         "certificate_type": certificate_type,
         "number": number,
@@ -94,15 +95,32 @@ def _decorate(row):
     return item
 
 
-def list_certificates():
+def list_holders() -> list[str]:
     with connect_db() as connection:
         rows = connection.execute(
-            """
+            "SELECT DISTINCT holder_name FROM certificates WHERE deleted_at IS NULL ORDER BY holder_name"
+        ).fetchall()
+    return ["本人", *(row[0] for row in rows if row[0] != "本人")]
+
+
+def list_certificates(include_deleted: bool = False):
+    return _list_records("" if include_deleted else "WHERE x.deleted_at IS NULL")
+
+
+def list_deleted_certificates() -> list[dict]:
+    return _list_records("WHERE x.deleted_at IS NOT NULL", "x.deleted_at DESC,")
+
+
+def _list_records(where, priority=""):
+    with connect_db() as connection:
+        rows = connection.execute(
+            f"""
             SELECT x.*, c.name AS category_name,
                    (SELECT COUNT(*) FROM attachments a WHERE a.certificate_id = x.id) AS attachment_count
             FROM certificates x
             JOIN categories c ON c.id = x.category_id
-            ORDER BY
+            {where}
+            ORDER BY {priority}
                 CASE WHEN x.expiry_kind = 'dated' THEN 0 ELSE 1 END,
                 x.expiry_date,
                 x.updated_at DESC
@@ -111,16 +129,16 @@ def list_certificates():
     return [_decorate(row) for row in rows]
 
 
-def get_certificate(certificate_id):
+def get_certificate(certificate_id, include_deleted: bool = False):
     with connect_db() as connection:
         row = connection.execute(
             """
             SELECT x.*, c.name AS category_name
             FROM certificates x
             JOIN categories c ON c.id = x.category_id
-            WHERE x.id = ?
+            WHERE x.id = ? AND (? OR x.deleted_at IS NULL)
             """,
-            (certificate_id,),
+            (certificate_id, include_deleted),
         ).fetchone()
         if row is None:
             return None
@@ -158,11 +176,11 @@ def save_certificate(form, certificate_id=None):
             cursor = connection.execute(
                 """
                 INSERT INTO certificates(
-                    name, category_id, certificate_type, number, issue_date,
+                    name, holder_name, category_id, certificate_type, number, issue_date,
                     expiry_kind, expiry_date, issuer, reminder_enabled,
                     remind_days, remark, created_at, updated_at
                 ) VALUES (
-                    :name, :category_id, :certificate_type, :number, :issue_date,
+                    :name, :holder_name, :category_id, :certificate_type, :number, :issue_date,
                     :expiry_kind, :expiry_date, :issuer, :reminder_enabled,
                     :remind_days, :remark, :created_at, :updated_at
                 )
@@ -172,14 +190,14 @@ def save_certificate(form, certificate_id=None):
             return cursor.lastrowid
 
         existing = connection.execute(
-            "SELECT id FROM certificates WHERE id = ?", (certificate_id,)
+            "SELECT id FROM certificates WHERE id = ? AND deleted_at IS NULL", (certificate_id,)
         ).fetchone()
         if existing is None:
             raise ValueError("证件记录不存在。")
         connection.execute(
             """
             UPDATE certificates SET
-                name = :name, category_id = :category_id,
+                name = :name, holder_name = :holder_name, category_id = :category_id,
                 certificate_type = :certificate_type, number = :number,
                 issue_date = :issue_date, expiry_kind = :expiry_kind,
                 expiry_date = :expiry_date, issuer = :issuer,
@@ -193,26 +211,59 @@ def save_certificate(form, certificate_id=None):
         return certificate_id
 
 
-def delete_certificate(certificate_id):
+def soft_delete_certificate(certificate_id) -> None:
     with connect_db() as connection:
-        rows = connection.execute(
-            "SELECT relative_path FROM attachments WHERE certificate_id = ?",
+        cursor = connection.execute(
+            "UPDATE certificates SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+            (datetime.now(timezone.utc).isoformat(), certificate_id),
+        )
+        if not cursor.rowcount:
+            raise ValueError("证件不存在或已移至回收站。")
+
+
+def restore_certificate(certificate_id) -> None:
+    with connect_db() as connection:
+        cursor = connection.execute(
+            "UPDATE certificates SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL",
             (certificate_id,),
+        )
+        if not cursor.rowcount:
+            raise ValueError("回收站中没有该证件。")
+
+
+def delete_certificate(certificate_id):
+    return purge_certificate(certificate_id)
+
+
+def purge_certificate(certificate_id) -> bool:
+    return _purge("id = ?", (certificate_id,))[1]
+
+
+def purge_all_deleted() -> tuple[int, bool]:
+    return _purge("deleted_at IS NOT NULL", ())
+
+
+def _purge(condition, params):
+    # Snapshot paths and delete the same records atomically; unlink only after commit.
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute(
+            f"SELECT relative_path FROM attachments WHERE certificate_id IN "
+            f"(SELECT id FROM certificates WHERE {condition})", params,
         ).fetchall()
-        exists = connection.execute(
-            "SELECT 1 FROM certificates WHERE id = ?", (certificate_id,)
-        ).fetchone()
-        if not exists:
+        count = connection.execute(f"DELETE FROM certificates WHERE {condition}", params).rowcount
+        if params and not count:
             raise ValueError("证件记录不存在。")
-        connection.execute("DELETE FROM certificates WHERE id = ?", (certificate_id,))
 
     attachment_root = get_runtime_paths().attachments.resolve()
     cleanup_failed = False
     for row in rows:
-        candidate = (attachment_root / row["relative_path"]).resolve()
-        if candidate.is_relative_to(attachment_root) and candidate.is_file():
-            try:
-                candidate.unlink()
-            except OSError:
+        try:
+            candidate = attachment_root / row["relative_path"]
+            if candidate.resolve().is_relative_to(attachment_root):
+                candidate.unlink(missing_ok=True)
+            else:
                 cleanup_failed = True
-    return cleanup_failed
+        except OSError:
+            cleanup_failed = True
+    return count, cleanup_failed

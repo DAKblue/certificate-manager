@@ -8,7 +8,9 @@ def list_categories():
     with connect_db() as connection:
         rows = connection.execute(
             """
-            SELECT c.id, c.name, c.is_builtin, c.sort_order, COUNT(x.id) AS certificate_count
+            SELECT c.id, c.name, c.is_builtin, c.sort_order,
+                   COUNT(CASE WHEN x.deleted_at IS NULL THEN x.id END) AS certificate_count,
+                   COUNT(x.deleted_at) AS deleted_count
             FROM categories AS c
             LEFT JOIN certificates AS x ON x.category_id = c.id
             GROUP BY c.id

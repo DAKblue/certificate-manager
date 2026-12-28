@@ -2,7 +2,7 @@
 
 import shutil
 import sqlite3
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import QTemporaryFile, QDate, Qt, QUrl, Signal, QSize, QRectF
@@ -28,13 +28,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
     QScrollArea,
-    QTabBar, QStackedWidget,
+    QTabBar, QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
 )
 
 from app.version import APP_FULL_NAME, APP_VERSION, COPYRIGHT_NOTICE
 from app.runtime import get_runtime_paths
-from app.services import account_service, attachment_service, certificate_service, category_service
-from .widgets import choose_open_files, NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
+from app.services import account_service, attachment_service, certificate_service, category_service, template_service
+from .widgets import copy_number, choose_open_files, NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
 from .icons import create_app_icon, line_icon
 from .theme import theme
 from .watermark_dialog import WatermarkExportDialog, decode_image
@@ -244,6 +244,18 @@ class CertificateDialog(NativeDialog):
         form = QVBoxLayout(content)
         form.setContentsMargins(0, 0, 8, 0)
         form.setSpacing(18)
+        self.categories = categories
+        if not certificate:
+            templates = QHBoxLayout()
+            templates.addWidget(label("常用证件模板", "fieldLabel"))
+            self.template_combo = QComboBox()
+            self.template_combo.setAccessibleName("常用证件模板")
+            self.template_combo.addItem("选择模板自动填写")
+            for template in template_service.list_templates():
+                self.template_combo.addItem(template["label"], template)
+            self.template_combo.currentIndexChanged.connect(self._apply_template)
+            templates.addWidget(self.template_combo, 1)
+            form.addLayout(templates)
         self.form_sections = []
         for section_title in ("基本信息", "有效期与提醒", "其他信息"):
             section, section_layout = card()
@@ -260,6 +272,13 @@ class CertificateDialog(NativeDialog):
         self.field_errors = {}
         self.name_edit = QLineEdit()
         self.name_edit.setMaxLength(120)
+        self.holder_combo = QComboBox()
+        self.holder_combo.setEditable(True)
+        self.holder_combo.lineEdit().setMaxLength(40)
+        holders = ["本人", "配偶", "父亲", "母亲", "子女", *certificate_service.list_holders()]
+        self.holder_combo.addItems(list(dict.fromkeys(holders)))
+        if certificate:
+            self.holder_combo.setCurrentText(certificate.get("holder_name", "本人"))
         self.category_combo = QComboBox()
         for category in categories:
             self.category_combo.addItem(category["name"], category["id"])
@@ -321,7 +340,8 @@ class CertificateDialog(NativeDialog):
             self.field_errors[control] = error
             grid.addLayout(field, row, column, 1, span)
         basic, validity, other = self.form_sections
-        add_field(basic, 0, 0, "证件名称 *", self.name_edit, 2)
+        add_field(basic, 0, 0, "证件名称 *", self.name_edit)
+        add_field(basic, 0, 1, "持有人", self.holder_combo)
         add_field(basic, 1, 0, "证件分类 *", self.category_combo)
         add_field(basic, 1, 1, "证件类型 *", self.type_edit)
         add_field(basic, 2, 0, "证件编号", self.number_edit, 2)
@@ -369,8 +389,20 @@ class CertificateDialog(NativeDialog):
         self._update_expiry_controls()
         self._initial_draft = self._draft()
 
+    def _apply_template(self, index):
+        template = self.template_combo.itemData(index)
+        if not template:
+            return
+        self.name_edit.setText(template["name"])
+        category_id = template_service.resolve_template_category(template, self.categories)
+        self.category_combo.setCurrentIndex(self.category_combo.findData(category_id))
+        self.type_edit.setText(template["certificate_type"])
+        self.expiry_kind.setCurrentIndex(self.expiry_kind.findData(template["expiry_kind"]))
+        self.remind_days.setValue(template["remind_days"])
+        self.issuer_edit.setPlaceholderText(template["issuer_placeholder"])
+
     def _draft(self):
-        return (self.name_edit.text(), self.category_combo.currentData(), self.type_edit.text(),
+        return (self.name_edit.text(), self.holder_combo.currentText(), self.category_combo.currentData(), self.type_edit.text(),
                 self.number_edit.text(), self.issue_enabled.isChecked(), self.issue_date.date().toString("yyyy-MM-dd"),
                 self.expiry_kind.currentData(), self.expiry_date.date().toString("yyyy-MM-dd"),
                 self.reminder_enabled.isChecked(), self.remind_days.value(), self.issuer_edit.text(), self.remark_edit.toPlainText())
@@ -406,6 +438,7 @@ class CertificateDialog(NativeDialog):
         expiry_date = self.expiry_date.date().toString("yyyy-MM-dd") if expiry_kind == "dated" else ""
         form = {
             "name": self.name_edit.text(),
+            "holder_name": self.holder_combo.currentText(),
             "category_id": str(self.category_combo.currentData() or ""),
             "certificate_type": self.type_edit.text(),
             "number": self.number_edit.text(),
@@ -498,11 +531,17 @@ class CertificateDetailsDialog(NativeDialog):
         self.tabs.setAccessibleName("详情分区"); root.addWidget(self.tabs)
         self.sections=QStackedWidget(); root.addWidget(self.sections,1); self.tabs.currentChanged.connect(self.sections.setCurrentIndex)
         info=QWidget(); info_layout=QVBoxLayout(info); info_layout.setContentsMargins(0,0,0,0); info_layout.setSpacing(12)
-        self.summary=FieldGrid((("category","证件分类"),("type","证件类型"),("number","证件编号"),("status","有效期状态"),
+        self.summary=FieldGrid((("holder_name","持有人"),("category","证件分类"),("type","证件类型"),("number","证件编号"),("status","有效期状态"),
                                 ("issue","签发日期"),("expiry","截止日期"),("issuer","签发机构"),("reminder","提前提醒"),("remark","备注")))
         summary_scroll=QScrollArea(); summary_scroll.setWidgetResizable(True); summary_scroll.setWidget(self.summary)
         info_layout.addWidget(summary_scroll,1)
-        self.number_button=button("显示完整编号",self._toggle_number,"quiet"); info_layout.addWidget(self.number_button,0,Qt.AlignmentFlag.AlignLeft)
+        number_row = QHBoxLayout()
+        self.number_button = button("显示完整编号", self._toggle_number, "quiet")
+        self.copy_button = button("一键复制编号", self._copy_number)
+        number_row.addWidget(self.number_button)
+        number_row.addWidget(self.copy_button)
+        number_row.addStretch()
+        info_layout.addLayout(number_row)
         self.sections.addWidget(info)
         attachments_page=QWidget(); attachment_layout=QVBoxLayout(attachments_page); attachment_layout.setContentsMargins(0,0,0,0); attachment_layout.setSpacing(12)
         attachment_header=QHBoxLayout(); attachment_header.addWidget(label("电子附件","section")); attachment_header.addStretch()
@@ -522,7 +561,7 @@ class CertificateDetailsDialog(NativeDialog):
         self.image_page=QWidget(); self.image_layout=QVBoxLayout(self.image_page); self.image_layout.setContentsMargins(0,0,0,0)
         self.sections.addWidget(self.image_page)
         footer=QHBoxLayout()
-        delete=button("删除证件",self._delete_record,"danger"); footer.addWidget(delete); footer.addStretch()
+        delete=button("移至回收站",self._delete_record,"danger"); footer.addWidget(delete); footer.addStretch()
         footer.addWidget(button("返回",self.accept)); footer.addWidget(button("编辑证件",self._edit_record,"primary")); root.addLayout(footer)
         self.refresh()
 
@@ -545,19 +584,14 @@ class CertificateDetailsDialog(NativeDialog):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh()
 
+    def _copy_number(self):
+        record = certificate_service.get_certificate(self.certificate_id)
+        if record:
+            copy_number(self, record["number"])
+
     def _delete_record(self):
-        current=certificate_service.get_certificate(self.certificate_id)
-        if not current: return
-        if not confirm(self, "删除证件", f"删除“{current['name']}”及其{len(current['attachments'])}个附件？此操作无法直接撤销。", "删除证件", True):
-            return
-        try:
-            cleanup_failed = certificate_service.delete_certificate(self.certificate_id)
-        except (ValueError, OSError, sqlite3.Error) as error:
-            QMessageBox.warning(self, "未能删除", str(error))
-            return
-        if cleanup_failed:
-            QMessageBox.warning(self, "记录已删除", "部分附件文件未能清理，请检查目录权限。")
-        self.accept()
+        if move_to_bin(self, self.certificate_id):
+            self.accept()
 
     def refresh(self):
         certificate = certificate_service.get_certificate(self.certificate_id)
@@ -569,6 +603,7 @@ class CertificateDetailsDialog(NativeDialog):
         expiry = certificate["expiry_date"] or certificate["status_label"]
         self.heading.setText(certificate["name"])
         self.summary.set_values({
+            "holder_name": certificate["holder_name"],
             "category": certificate["category_name"], "type": certificate["certificate_type"],
             "number": (certificate["number"] or "未填写") if self.number_visible else certificate["masked_number"] or "未填写",
             "status": certificate["status_label"], "issue": certificate["issue_date"], "expiry": expiry,
@@ -577,6 +612,7 @@ class CertificateDetailsDialog(NativeDialog):
             "remark": certificate["remark"] or "无",
         })
         self.number_button.setVisible(bool(certificate["number"]))
+        self.copy_button.setEnabled(bool(certificate["number"]))
         selected_id = self._selected_id()
         scroll_position = self.attachments.verticalScrollBar().value()
         self.attachments.clear()
@@ -726,3 +762,89 @@ class CertificateDetailsDialog(NativeDialog):
         self.refresh()
         self.feedback.setText("附件记录已删除，部分文件清理失败，请检查目录权限。" if cleanup_failed else "附件已删除。")
         self.feedback.show()
+
+
+def move_to_bin(parent, record_id):
+    try:
+        record = certificate_service.get_certificate(record_id)
+        if not record or not confirm(parent, "移至回收站",
+                f"将“{record['name']}”移至回收站？证件和附件可在回收站恢复。", "移至回收站", True):
+            return False
+        certificate_service.soft_delete_certificate(record_id)
+        return True
+    except (ValueError, OSError, sqlite3.Error) as error:
+        QMessageBox.warning(parent, "未能移至回收站", str(error))
+        return False
+
+
+class RecycleBinDialog(NativeDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("回收站")
+        self.resize(780, 480)
+        layout = QVBoxLayout(self)
+        layout.addWidget(label("回收站", "heading"))
+        layout.addWidget(label("恢复后，证件和附件将重新出现在我的证件中。", "muted"))
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["证件名称", "持有人", "分类", "删除时间"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(3, 190)
+        self.table.verticalHeader().hide()
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        layout.addWidget(self.table)
+        actions = QHBoxLayout()
+        self.restore_button = button("恢复选中", lambda: self._act("restore"), "primary")
+        self.purge_button = button("彻底删除", lambda: self._act("purge"), "danger")
+        self.clear_button = button("清空回收站", lambda: self._act("clear"), "danger")
+        for action in (self.restore_button, self.purge_button, self.clear_button):
+            actions.addWidget(action)
+        actions.addStretch()
+        actions.addWidget(button("关闭", self.accept))
+        layout.addLayout(actions)
+        self.refresh()
+
+    def refresh(self):
+        rows = certificate_service.list_deleted_certificates()
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(rows))
+        for row, record in enumerate(rows):
+            deleted = datetime.fromisoformat(record["deleted_at"]).astimezone()
+            values = (record["name"], record["holder_name"], record["category_name"],
+                      deleted.strftime("%Y-%m-%d %H:%M:%S"))
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.ItemDataRole.UserRole, record["id"])
+                self.table.setItem(row, column, item)
+        self.clear_button.setEnabled(bool(rows))
+        self._selection_changed()
+
+    def _selection_changed(self):
+        selected = bool(self.table.selectedItems())
+        self.restore_button.setEnabled(selected)
+        self.purge_button.setEnabled(selected)
+
+    def _act(self, action):
+        selected = self.table.selectedItems()
+        if action != "clear" and not selected:
+            return
+        if action != "restore":
+            title = "清空回收站" if action == "clear" else "彻底删除"
+            target = f"全部 {self.table.rowCount()} 份证件" if action == "clear" else f"“{selected[0].text()}”"
+            if not confirm(self, title, f"彻底删除{target}及对应附件？此操作无法撤销。", title, True):
+                return
+        try:
+            failed = False
+            if action == "clear":
+                _, failed = certificate_service.purge_all_deleted()
+            elif action == "restore":
+                certificate_service.restore_certificate(selected[0].data(Qt.ItemDataRole.UserRole))
+            else:
+                failed = certificate_service.purge_certificate(selected[0].data(Qt.ItemDataRole.UserRole))
+            self.refresh()
+            if failed:
+                QMessageBox.warning(self, "记录已删除", "部分附件文件未能清理，请检查目录权限。")
+        except (ValueError, OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "操作失败", str(error))

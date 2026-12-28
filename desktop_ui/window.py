@@ -1,15 +1,14 @@
 """Native Windows shell with independently scrollable pages and a shared theme."""
-from datetime import date
 import logging
 from PySide6.QtCore import Qt, QSize, QTimer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
-                             QStackedWidget, QScrollArea, QButtonGroup, QMenu)
+                             QStackedWidget, QScrollArea, QButtonGroup, QMenu, QSystemTrayIcon)
 from app.version import APP_SHORT_NAME, APP_VERSION
 from PySide6.QtGui import QKeySequence, QShortcut
-from app.services import account_service
+from app.services import account_service, certificate_service
 from .dialogs import AboutDialog, ChangePasswordDialog
 from .pages import DashboardPage, CertificatePage, ReminderPage, CategoryPage, DataPage
-from .widgets import GlassFrame, ThemeSwitch, ElidedLabel, label, button, confirm, native_material, RoundedMenu, prepare_window
+from .widgets import clipboard_guard, GlassFrame, ThemeSwitch, ElidedLabel, label, button, confirm, native_material, RoundedMenu, prepare_window
 from .materials import AmbientCanvas
 from .icons import create_app_icon, line_icon
 from .theme import theme
@@ -23,6 +22,12 @@ class MainWindow(QMainWindow):
     def __init__(self, username):
         super().__init__()
         self._session_exit = False
+        self.tray_icon = None
+        self.clipboard_guard = clipboard_guard()
+        self.new_shortcut = QShortcut(QKeySequence("Ctrl+N"), self)
+        self.new_shortcut.activated.connect(self._new_record)
+        self.search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        self.search_shortcut.activated.connect(self._focus_search)
         self.lock_shortcut = QShortcut(QKeySequence("Ctrl+L"), self)
         self.lock_shortcut.activated.connect(self._relaunch_for_login)
         self.setWindowTitle(f"{APP_SHORT_NAME} {APP_VERSION}")
@@ -86,6 +91,79 @@ class MainWindow(QMainWindow):
         right.addWidget(self.stack, 1); root.addLayout(right, 1)
         theme().changed.connect(self._theme_changed)
         self._navigate(0)
+        self._init_tray()
+        QApplication.instance().aboutToQuit.connect(self._cleanup)
+        self.notify_due_certificates()
+
+    def _show_main(self):
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _new_record(self):
+        self._show_main()
+        self._navigate(1)
+        self.pages[1].add_record()
+
+    def _focus_search(self):
+        self._navigate(1)
+        page = self.pages[1]
+        page.filters.show()
+        page.search.setFocus()
+        page.search.selectAll()
+
+    def _show_reminders(self):
+        self._show_main()
+        self._navigate(2)
+
+    def _init_tray(self):
+        if QApplication.platformName() == "offscreen" or not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray_icon = QSystemTrayIcon(create_app_icon(), self)
+        self.tray_icon.setToolTip(f"{APP_SHORT_NAME} {APP_VERSION}")
+        self.tray_menu = QMenu(self)
+        self.tray_menu.addAction("显示主窗口", self._show_main)
+        self.tray_menu.addAction("添加证件", self._new_record)
+        self.tray_menu.addAction("查看到期提醒", self._show_reminders)
+        self.tray_menu.addAction("锁定应用", self._relaunch_for_login)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction("退出程序", self._quit)
+        self.tray_icon.setContextMenu(self.tray_menu)
+        self.tray_icon.activated.connect(self._tray_activated)
+        self.tray_icon.messageClicked.connect(self._show_reminders)
+        self.tray_icon.show()
+
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._show_main()
+
+    def notify_due_certificates(self):
+        if self.tray_icon is None or not QSystemTrayIcon.supportsMessages():
+            return
+        records = certificate_service.list_certificates()
+        expired = sum(item["status"] == "expired" for item in records)
+        due = sum(item["reminder_due"] for item in records)
+        if expired or due:
+            self.tray_icon.showMessage(APP_SHORT_NAME, f"{expired} 份证件已过期，{due} 份证件已进入提醒期。")
+
+    def _cleanup(self):
+        self.clipboard_guard.clear_now()
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+            self.tray_icon.deleteLater()
+            self.tray_icon = None
+
+    def _quit(self):
+        if self._has_drafts():
+            self._show_main()
+            if not confirm(self, "放弃未保存修改？", "分类草稿尚未保存，退出会放弃这些修改。", "放弃并退出", True):
+                return
+        self._session_exit = True
+        self.close()
+        QApplication.quit()
 
     def _navigate(self, index, filters=None):
         logging.info("Navigate page=%s", self.NAMES[index])
@@ -163,14 +241,20 @@ class MainWindow(QMainWindow):
             self._relaunch_for_login()
 
     def closeEvent(self, event):
+        if not self._session_exit and self.tray_icon is not None and self.tray_icon.isVisible():
+            self.hide()
+            event.ignore()
+            return
         if not self._session_exit and self._has_drafts():
             if not confirm(self, "放弃未保存修改？", "分类草稿尚未保存，关闭程序会放弃这些修改。", "放弃并关闭", True):
                 event.ignore(); return
+        self._cleanup()
         account_service.lock_session()
         event.accept()
 
     def _relaunch_for_login(self):
         self._session_exit = True
         self.hide()
+        self._cleanup()
         account_service.lock_session()
         QApplication.exit(self.RELAUNCH_FOR_LOGIN)

@@ -10,8 +10,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
     QStyle, QStyleOptionViewItem, QSizePolicy, QBoxLayout, QFrame, QListWidgetItem)
 from app.runtime import get_runtime_paths
 from app.services import certificate_service, category_service, backup_service, data_service
-from .dialogs import CertificateDialog, CertificateDetailsDialog
-from .widgets import (choose_open_file, label, button, card, NativeDialog, BusyDialog, confirm,
+from .dialogs import CertificateDialog, CertificateDetailsDialog, RecycleBinDialog, move_to_bin
+from .widgets import (copy_number, choose_open_file, label, button, card, NativeDialog, BusyDialog, confirm,
                       EmptyState, CategoryEntry, FilterBar, ElidedLabel, RoundedMenu)
 from .theme import theme
 from .icons import line_icon
@@ -70,6 +70,24 @@ class Page(QWidget):
             else:
                 self.navigate.emit(1, {"record_id": dialog.saved_id})
 
+    def _selected_id(self):
+        row = self.table.currentRow()
+        item = self.table.item(row, 0) if row >= 0 else None
+        return item.data(Qt.ItemDataRole.UserRole) if item and self.table.selectedItems() else None
+
+    def _edit(self, record_id=None):
+        record_id = self._selected_id() if record_id is None else record_id
+        if record_id is None:
+            return
+        record = certificate_service.get_certificate(record_id)
+        if record and CertificateDialog(category_service.list_categories(), record, self).exec() == QDialog.DialogCode.Accepted:
+            self.refresh()
+
+    def _delete(self, record_id=None):
+        record_id = self._selected_id() if record_id is None else record_id
+        if record_id is not None and move_to_bin(self, record_id):
+            self.refresh()
+
 
 class RecordDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
@@ -125,6 +143,15 @@ class RecordDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _RecordItem(QTableWidgetItem):
+    def __init__(self, value, key):
+        super().__init__(str(value))
+        self.sort_key = key
+
+    def __lt__(self, other):
+        return self.sort_key < other.sort_key
+
+
 class RecordTable(QTableWidget):
     record_opened = Signal(int)
     record_edited = Signal(int)
@@ -166,8 +193,39 @@ class RecordTable(QTableWidget):
             for column, width in enumerate((0, 148, 138, 108, 104, 68, 64)):
                 if column:
                     self.setColumnWidth(column, width)
+        self.horizontalHeader().setSortIndicator(1 if compact else 2, Qt.SortOrder.AscendingOrder)
+        self.setSortingEnabled(True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._context_menu)
         self.cellDoubleClicked.connect(self._open)
         theme().changed.connect(self._theme_changed)
+
+    def _context_menu(self, pos):
+        row = self.rowAt(pos.y())
+        if row >= 0:
+            self.selectRow(row)
+            record_id = self.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            self._show_menu(record_id, self.viewport().mapToGlobal(pos))
+
+    def _show_menu(self, record_id, pos):
+        menu = RoundedMenu(self)
+        view = menu.addAction("查看详情")
+        copy = menu.addAction("复制完整编号")
+        edit = menu.addAction("编辑证件")
+        menu.addSeparator()
+        remove = menu.addAction("移至回收站")
+        chosen = menu.exec(pos)
+        menu.deleteLater()
+        if chosen == view:
+            self.record_opened.emit(record_id)
+        elif chosen == copy:
+            record = certificate_service.get_certificate(record_id)
+            if record:
+                copy_number(self, record["number"])
+        elif chosen == edit:
+            self.record_edited.emit(record_id)
+        elif chosen == remove:
+            self.record_deleted.emit(record_id)
 
     def _hover(self, row, column):
         if self.hover_row != row:
@@ -213,6 +271,7 @@ class RecordTable(QTableWidget):
         previous = self.item(self.currentRow(), 0) if self.currentRow() >= 0 and self.selectedItems() else None
         previous_id = previous.data(Qt.ItemDataRole.UserRole) if previous else None
         scroll = self.verticalScrollBar().value()
+        self.setSortingEnabled(False)
         self.clearContents()
         self.setRowCount(len(items))
         self.clearSelection()
@@ -225,12 +284,23 @@ class RecordTable(QTableWidget):
             values = [data["name"], expiry, data["status_label"]] if self.compact else [data["name"], data["category_name"], expiry, data["status_label"], remaining_text, str(data["attachment_count"]), ""]
             if self.reminder:
                 values = [data["name"], data["category_name"], expiry, remaining_text, f"{data['remind_days']} 天"]
+            keys = list(values)
+            # ISO dates sort chronologically; undated records follow dated ones.
+            keys[1 if self.compact else 2] = (not data["expiry_date"], data["expiry_date"] or expiry)
+            if not self.compact:
+                keys[3 if self.reminder else 4] = (remaining is None, remaining or 0)
+                if self.reminder:
+                    keys[4] = data["remind_days"]
+                else:
+                    keys[5] = data["attachment_count"]
             for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
+                item = _RecordItem(value, keys[column])
                 item.setToolTip(str(value))
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, data["id"])
                     subtitle = data["certificate_type"] if self.reminder else data["masked_number"] or data["certificate_type"] or "未填写编号"
+                    if data.get("holder_name") and not self.compact:
+                        subtitle = f"{data['holder_name']} · {subtitle}"
                     item.setData(Qt.ItemDataRole.UserRole + 1, ("title", data["name"], subtitle))
                 if not self.reminder and column == (2 if self.compact else 3):
                     item.setData(Qt.ItemDataRole.UserRole + 1, ("status", data["status"], data["status_label"]))
@@ -242,19 +312,17 @@ class RecordTable(QTableWidget):
                 trigger = button("", role="rowMenu"); trigger.setFixedSize(40, 40)
                 trigger.setIcon(line_icon("more", theme().colors["muted"])); trigger.setIconSize(QSize(18, 18))
                 trigger.setAccessibleName(f"{data['name']}的更多操作")
-                menu = RoundedMenu(trigger)
-                record_id = data["id"]
-                menu.addAction("查看详情", lambda checked=False, rid=record_id: self.record_opened.emit(rid))
-                menu.addAction("编辑证件", lambda checked=False, rid=record_id: self.record_edited.emit(rid))
-                menu.addSeparator()
-                menu.addAction("删除证件", lambda checked=False, rid=record_id: self.record_deleted.emit(rid))
-                trigger.clicked.connect(lambda checked=False, m=menu, b=trigger: m.exec(b.mapToGlobal(b.rect().bottomLeft())))
+                trigger.clicked.connect(
+                    lambda checked=False, rid=data["id"], b=trigger:
+                    self._show_menu(rid, b.mapToGlobal(b.rect().bottomLeft()))
+                )
                 actions.addWidget(trigger, 0, Qt.AlignmentFlag.AlignCenter)
                 self.setCellWidget(row, 6, holder)
             if data["id"] == previous_id:
                 self.selectRow(row)
         if self.compact:
             self.setFixedHeight(42 + min(len(items), 4) * 72 + 18)
+        self.setSortingEnabled(True)
         self.verticalScrollBar().setValue(scroll)
 
 
@@ -300,6 +368,8 @@ class DashboardPage(Page):
         content.addWidget(self.upcoming_hint)
         self.table = RecordTable(compact=True)
         self.table.record_opened.connect(self.open_record)
+        self.table.record_edited.connect(self._edit)
+        self.table.record_deleted.connect(self._delete)
         content.addWidget(self.table)
         self.empty = EmptyState("calendar", compact=True)
         self.empty.primary.clicked.connect(self.add_record)
@@ -368,20 +438,24 @@ class CertificatePage(Page):
         super().__init__("我的证件", "查找、整理和更新你的证件资料。", parent)
         self.items = []
         self.add_button = button("＋ 添加证件", self._add_in_category, "primary")
+        self.recycle_button = button("回收站", self._recycle_bin)
+        self.header.addWidget(self.recycle_button)
         self.header.addWidget(self.add_button)
         self.container, layout = card()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索名称、编号、类型或签发机构")
+        self.search.setPlaceholderText("搜索名称、持有人、编号、类型或签发机构")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._filter)
         self.category_filter = QComboBox()
         self.category_filter.setMinimumWidth(140)
         self.category_filter.currentIndexChanged.connect(self._filter)
+        self.holder_filter = QComboBox()
+        self.holder_filter.currentIndexChanged.connect(self._filter)
         self.status_filter = QComboBox()
         for text, key in (("全部状态", "all"), ("90 天内到期", "soon"), ("已过期", "expired"), ("正常", "normal"), ("长期有效", "no_expiry"), ("有效期待确认", "unknown")):
             self.status_filter.addItem(text, key)
         self.status_filter.currentIndexChanged.connect(self._filter)
-        self.filters = FilterBar((("搜索证件", self.search), ("证件分类", self.category_filter), ("有效期状态", self.status_filter)))
+        self.filters = FilterBar((("搜索证件", self.search), ("证件分类", self.category_filter), ("有效期状态", self.status_filter), ("持有人", self.holder_filter)))
         layout.addWidget(self.filters)
         count_row = QHBoxLayout()
         self.count_label = label("", "muted"); count_row.addWidget(self.count_label); count_row.addStretch()
@@ -403,6 +477,12 @@ class CertificatePage(Page):
         self.outer.addWidget(self.container, 1)
         self.outer.addStretch(0)
 
+    def _recycle_bin(self):
+        dialog = RecycleBinDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+        self.refresh()
+
     def _add_in_category(self):
         self.add_record(category_id=self.category_filter.currentData())
 
@@ -420,19 +500,27 @@ class CertificatePage(Page):
 
     def refresh(self):
         self.items = certificate_service.list_certificates()
-        selected = self.category_filter.currentData()
-        self.category_filter.blockSignals(True)
-        self.category_filter.clear(); self.category_filter.addItem("全部分类", None)
-        for item in category_service.list_categories():
-            self.category_filter.addItem(item["name"], item["id"])
-        self.category_filter.setCurrentIndex(max(0, self.category_filter.findData(selected)))
-        self.category_filter.blockSignals(False)
+        categories = category_service.list_categories()
+        deleted = sum(item.get("deleted_count", 0) for item in categories)
+        self.recycle_button.setText(f"回收站 ({deleted})" if deleted else "回收站")
+        for combo, title, options in (
+            (self.category_filter, "全部分类", [(c["name"], c["id"]) for c in categories]),
+            (self.holder_filter, "全部持有人", [(h, h) for h in certificate_service.list_holders()]),
+        ):
+            selected = combo.currentData()
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItem(title, None)
+                for name, key in options:
+                    combo.addItem(name, key)
+                combo.setCurrentIndex(max(0, combo.findData(selected)))
         self._filter()
 
     def apply_filter(self, value):
-        blockers = [QSignalBlocker(control) for control in (self.search, self.category_filter, self.status_filter)]
+        blockers = [QSignalBlocker(control) for control in (self.search, self.category_filter, self.status_filter, self.holder_filter)]
         self.search.clear()
         self.category_filter.setCurrentIndex(max(0, self.category_filter.findData(value.get("category"))))
+        self.holder_filter.setCurrentIndex(max(0, self.holder_filter.findData(value.get("holder_name"))))
         self.status_filter.setCurrentIndex(max(0, self.status_filter.findData(value.get("status", "all"))))
         del blockers
         self.table.clearSelection()
@@ -446,12 +534,15 @@ class CertificatePage(Page):
     def _filter(self, *_):
         query = self.search.text().strip().casefold()
         category_id = self.category_filter.currentData()
+        holder = self.holder_filter.currentData()
         status = self.status_filter.currentData()
         visible = []
         for item in self.items:
+            if holder and item.get("holder_name", "本人") != holder:
+                continue
             if category_id and item["category_id"] != category_id:
                 continue
-            if query and query not in " ".join(str(item.get(key) or "") for key in ("name", "number", "category_name", "certificate_type", "issuer")).casefold():
+            if query and query not in " ".join(str(item.get(key) or "") for key in ("name", "holder_name", "number", "category_name", "certificate_type", "issuer")).casefold():
                 continue
             if status == "soon":
                 if item["remaining_days"] is None or not 0 <= item["remaining_days"] <= 90:
@@ -474,8 +565,8 @@ class CertificatePage(Page):
                                      QSizePolicy.Policy.Expanding if visible else QSizePolicy.Policy.Maximum)
         self.outer.setStretch(1, 1 if visible else 0)
         self.outer.setStretch(2, 0 if visible else 1)
-        filtered = bool(query or category_id or status not in (None, "all"))
-        self.empty_mode = "welcome" if not self.items and not filtered else "category" if category_id and not query and status in (None, "all") else "filtered"
+        filtered = bool(query or holder or category_id or status not in (None, "all"))
+        self.empty_mode = "welcome" if not self.items and not filtered else "category" if category_id and not holder and not query and status in (None, "all") else "filtered"
         if self.empty_mode == "welcome":
             self.empty.configure("添加第一份证件", "记录基本信息和有效期，电子附件随时补充。\n从这里开始建立你的个人资料库。", "＋ 添加证件", "从备份恢复")
         elif self.empty_mode == "category":
@@ -489,37 +580,10 @@ class CertificatePage(Page):
         self.add_button.setVisible(bool(visible) or self.empty_mode == "filtered")
         self.reset_button.setVisible(filtered and bool(visible))
 
-    def _selected_id(self):
-        row = self.table.currentRow()
-        item = self.table.item(row, 0) if row >= 0 else None
-        return item.data(Qt.ItemDataRole.UserRole) if item and self.table.selectedItems() else None
-
     def _view(self):
         record_id = self._selected_id()
         if record_id is not None:
             self.open_record(record_id)
-
-    def _edit(self, record_id=None):
-        record_id = self._selected_id() if record_id is None else record_id
-        if record_id is None:
-            return
-        record = certificate_service.get_certificate(record_id)
-        if record and CertificateDialog(category_service.list_categories(), record, self).exec() == QDialog.DialogCode.Accepted:
-            self.refresh()
-
-    def _delete(self, record_id=None):
-        record_id = self._selected_id() if record_id is None else record_id
-        record = certificate_service.get_certificate(record_id) if record_id is not None else None
-        if not record or not confirm(self, "删除证件", f"删除“{record['name']}”及其{len(record['attachments'])}个附件？此操作无法直接撤销。", "删除证件", True):
-            return
-        try:
-            cleanup_failed = certificate_service.delete_certificate(record_id)
-        except (ValueError, OSError, sqlite3.Error) as error:
-            QMessageBox.warning(self, "未能删除", str(error))
-            return
-        self.refresh()
-        if cleanup_failed:
-            QMessageBox.warning(self, "记录已删除", "部分附件文件未能清理，请检查目录权限。")
 
 
 class ReminderPage(Page):
@@ -544,6 +608,8 @@ class ReminderPage(Page):
         self.view_button.setEnabled(False)
         self.table = RecordTable(reminder=True)
         self.table.record_opened.connect(self.open_record)
+        self.table.record_edited.connect(self._edit)
+        self.table.record_deleted.connect(self._delete)
         self.table.itemSelectionChanged.connect(lambda: self.view_button.setEnabled(bool(self.table.selectedItems())))
         layout.addWidget(self.table,1)
         self.empty = EmptyState("calendar", compact=True)
@@ -556,7 +622,7 @@ class ReminderPage(Page):
         note.addWidget(label("提醒在应用内查看", "muted")); note.addStretch()
         self.rule_button = button("展开提醒规则", self._toggle_rule, "quiet")
         note.addWidget(self.rule_button); self.outer.addLayout(note)
-        self.rule = label("仅显示已开启提醒、未过期且进入各自提前提醒天数的证件。\n“距到期”是当前剩余时间，“提前提醒”是该证件设置的提醒阈值。提醒不发送系统推送。", "notice")
+        self.rule = label("仅显示已开启提醒、未过期且进入各自提前提醒天数的证件。\n“距到期”是当前剩余时间，“提前提醒”是该证件设置的提醒阈值。系统支持托盘通知时，登录后会汇总提示已过期和进入提醒期的证件。", "notice")
         self.rule.hide(); self.outer.addWidget(self.rule)
         self.outer.addStretch(0)
 
@@ -707,9 +773,9 @@ class CategoryPage(Page):
         target=QComboBox(); target.addItem("请选择转入分类",None)
         for item in self.categories:
             if item["id"]!=category["id"]: target.addItem(item["name"],item["id"])
-        count=category["certificate_count"]
+        count=category["certificate_count"] + category["deleted_count"]
         if count:
-            layout.addWidget(label(f"{count}份证件及附件将保留，请选择转入分类：")); layout.addWidget(target)
+            layout.addWidget(label(f"{count}份证件（含回收站）及附件将保留，请选择转入分类：")); layout.addWidget(target)
         else: layout.addWidget(label("分类为空，删除不会影响其他证件。"))
         error=label("","error"); error.hide(); layout.addWidget(error)
         def remove():

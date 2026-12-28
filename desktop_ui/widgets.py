@@ -42,6 +42,63 @@ def card():
     return widget, layout
 
 
+class ClipboardGuard(QObject):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._text = None
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.clear_now)
+
+    def copy_sensitive(self, text: str, ttl_seconds: int = 30):
+        QApplication.clipboard().setText(text)
+        self._text = text
+        self._timer.start(max(0, int(ttl_seconds * 1000)))
+
+    def clear_now(self):
+        self._timer.stop()
+        text, self._text = self._text, None
+        if text is not None and QApplication.clipboard().text() == text:
+            QApplication.clipboard().clear()
+
+
+def clipboard_guard():
+    # Keep protection alive when the details dialog closes before the timeout.
+    app = QApplication.instance()
+    if not hasattr(app, "_certificate_guard"):
+        app._certificate_guard = ClipboardGuard(app)
+        app.aboutToQuit.connect(app._certificate_guard.clear_now)
+    return app._certificate_guard
+
+
+def show_toast(parent, message, duration_ms=2600):
+    window = parent.window()
+    banner = window.findChild(QLabel, "certificateToast", Qt.FindChildOption.FindDirectChildrenOnly)
+    if banner is None:
+        banner = QLabel(window)
+        banner.setObjectName("certificateToast")
+        banner.setTextFormat(Qt.TextFormat.PlainText)
+        banner.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        banner.setStyleSheet("background:#243447;color:white;padding:10px 18px;border-radius:8px")
+        banner.timer = QTimer(banner)
+        banner.timer.setSingleShot(True)
+        banner.timer.timeout.connect(banner.hide)
+    banner.setText(message)
+    banner.adjustSize()
+    banner.move((window.width() - banner.width()) // 2, window.height() - banner.height() - 24)
+    banner.show()
+    banner.raise_()
+    banner.timer.start(duration_ms)
+
+
+def copy_number(parent, number):
+    if number:
+        clipboard_guard().copy_sensitive(number)
+        show_toast(parent, "已复制完整编号，30 秒后自动清空剪贴板")
+    else:
+        show_toast(parent, "该证件未填写编号")
+
+
 class EmptyState(QWidget):
     """Content-sized empty state. Surplus window height belongs outside this widget."""
     def __init__(self, icon="certificates", compact=False, parent=None):
@@ -156,16 +213,18 @@ class FilterBar(QWidget):
         self.narrow = narrow
         for field in self.fields:
             self.grid.removeWidget(field)
-        for column in range(3):
+        for column in range(len(self.fields)):
             self.grid.setColumnStretch(column, 0)
         if narrow:
-            self.grid.addWidget(self.fields[0], 0, 0, 1, 2)
-            self.grid.addWidget(self.fields[1], 1, 0); self.grid.addWidget(self.fields[2], 1, 1)
-            self.grid.setColumnStretch(0, 1); self.grid.setColumnStretch(1, 1)
+            columns = len(self.fields) - 1
+            self.grid.addWidget(self.fields[0], 0, 0, 1, columns)
+            for column, field in enumerate(self.fields[1:]):
+                self.grid.addWidget(field, 1, column)
+                self.grid.setColumnStretch(column, 1)
         else:
             for column, field in enumerate(self.fields):
                 self.grid.addWidget(field, 0, column)
-            self.grid.setColumnStretch(0, 3); self.grid.setColumnStretch(1, 1); self.grid.setColumnStretch(2, 1)
+                self.grid.setColumnStretch(column, 1 if column else 3)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -174,7 +233,7 @@ class FilterBar(QWidget):
     def _reflow(self):
         # Reconfigure only after the current layout pass, with a small dead band
         # so a scrollbar appearing at the breakpoint does not toggle the layout.
-        self._arrange(self.width() < (740 if self.narrow else 700))
+        self._arrange(self.width() < (740 if self.narrow else 700) + 140 * (len(self.fields) - 3))
 
 
 class FieldGrid(QWidget):

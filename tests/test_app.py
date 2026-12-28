@@ -196,12 +196,12 @@ class ServiceTests(unittest.TestCase):
 
     def test_csv_masking_and_formula_escaping(self):
         self.add_certificate(name="=1+1", issuer="+123", remark="@test", certificate_type="-1")
-        row = list(csv.reader(io.StringIO(data_service.export_csv())))[1]
-        self.assertEqual([row[i] for i in (0, 2, 3, 7, 10)],
+        row = next(csv.DictReader(io.StringIO(data_service.export_csv().lstrip("\ufeff"))))
+        self.assertEqual([row[i] for i in ("证件名称", "类型", "证件编号", "签发机构", "备注")],
                          ["'=1+1", "'-1", "•••• 9012", "'+123", "'@test"])
         path = data_service.save_csv_export(include_number=True)
         with path.open(encoding="utf-8-sig", newline="") as stream:
-            self.assertEqual(list(csv.reader(stream))[1][3], self.form["number"])
+            self.assertEqual(next(csv.DictReader(stream))["证件编号"], self.form["number"])
 
     def test_clear_backs_up_and_retains_account(self):
         accounts.create_account("sample", "password")
