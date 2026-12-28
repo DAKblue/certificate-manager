@@ -2,7 +2,6 @@
 
 import shutil
 import sqlite3
-import hashlib
 from datetime import date
 from pathlib import Path
 
@@ -14,7 +13,6 @@ from PySide6.QtWidgets import (
     QDateEdit,
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QFormLayout,
     QGridLayout,
     QHBoxLayout,
@@ -32,11 +30,37 @@ from PySide6.QtWidgets import (
     QTabBar, QStackedWidget,
 )
 
+from app.version import APP_FULL_NAME, APP_VERSION, COPYRIGHT_NOTICE
 from app.runtime import get_runtime_paths
 from app.services import account_service, attachment_service, certificate_service, category_service
-from .widgets import NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
+from .widgets import choose_open_files, NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
 from .icons import create_app_icon, line_icon
 from .theme import theme
+
+
+class AboutDialog(NativeDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("关于软件")
+        self.setWindowIcon(create_app_icon())
+        self.resize(540, 400)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 26, 28, 22)
+        layout.setSpacing(12)
+        layout.addWidget(label(APP_FULL_NAME, "heading"))
+        layout.addWidget(label(APP_VERSION, "section"))
+        layout.addWidget(label("Python / PySide6 桌面应用，使用 SQLite 本地数据库，附件保存在本机。"))
+        layout.addWidget(label("数据目录", "muted"))
+        path = label(str(get_runtime_paths().root))
+        path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse |
+                                     Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        layout.addWidget(path)
+        layout.addWidget(label(f"{COPYRIGHT_NOTICE} · MIT 许可证"))
+        layout.addWidget(label(
+            "PySide6 / Qt、Werkzeug、cryptography、Nuitka 和 HarmonyOS Sans SC 字体"
+            "分别适用各自的许可证。", "muted"))
+        layout.addStretch()
+        layout.addWidget(button("关闭", self.accept, "primary"), 0, Qt.AlignmentFlag.AlignRight)
 
 
 class LoginDialog(NativeDialog):
@@ -357,7 +381,7 @@ class CertificateDialog(NativeDialog):
 
 
 class LocalFile:
-    """Adapt a selected local path to the small interface used by old services."""
+    """Adapt a selected local path to the small interface used by attachment services."""
 
     def __init__(self, path, stream):
         self.path = Path(path)
@@ -366,13 +390,6 @@ class LocalFile:
 
     def save(self, destination):
         shutil.copyfile(self.path, destination)
-
-
-def _file_digest(stream):
-    digest = hashlib.sha256()
-    while chunk := stream.read(65536):
-        digest.update(chunk)
-    return digest.digest()
 
 
 class AttachmentList(QListWidget):
@@ -523,7 +540,7 @@ class CertificateDetailsDialog(NativeDialog):
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
     def _upload(self):
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths = choose_open_files(
             self,
             "选择并添加附件",
             str(get_runtime_paths().attachments),
@@ -549,29 +566,7 @@ class CertificateDetailsDialog(NativeDialog):
                 path = Path(raw_path)
                 try:
                     with path.open("rb") as stream:
-                        current = certificate_service.get_certificate(self.certificate_id)
-                        if not current:
-                            raise ValueError("证件记录不存在。")
                         size = path.stat().st_size
-                        duplicate = False
-                        if size <= 10 * 1024 * 1024:
-                            for item in current["attachments"]:
-                                if item["original_name"] == path.name and item["size_bytes"] == size:
-                                    stored = attachment_service.get_attachment(item["id"])
-                                    root = get_runtime_paths().attachments.resolve()
-                                    if not stored:
-                                        continue
-                                    candidate = (root / stored["relative_path"]).resolve()
-                                    if candidate.is_relative_to(root) and candidate.is_file():
-                                        stream.seek(0)
-                                        source_hash = _file_digest(stream)
-                                        with candidate.open("rb") as existing:
-                                            duplicate = source_hash == _file_digest(existing)
-                                        if duplicate:
-                                            break
-                        if duplicate:
-                            skipped.append(path.name)
-                            continue
                         if path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and size <= 10 * 1024 * 1024:
                             reader = QImageReader(str(path)); reader.setAllocationLimit(64); reader.setAutoTransform(True)
                             dimensions = reader.size()
@@ -580,8 +575,8 @@ class CertificateDetailsDialog(NativeDialog):
                             if reader.read().isNull():
                                 raise ValueError("图片无法解码，可能已损坏或尺寸过大。")
                         stream.seek(0)
-                        attachment_service.save_upload(self.certificate_id, LocalFile(path, stream))
-                        added.append(path.name)
+                        saved = attachment_service.save_upload(self.certificate_id, LocalFile(path, stream))
+                        (added if saved else skipped).append(path.name)
                 except (ValueError, OSError, sqlite3.Error) as error:
                     failed.append((str(path), str(error)))
             return added, skipped, failed

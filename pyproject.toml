@@ -1,4 +1,6 @@
 [project]
+version = "1.0.0"
+description = "证件管家本地电子证件管理系统"
 name = "certificate-manager-desktop"
 
 [tool.pyside6-project]
@@ -17,6 +19,7 @@ files = [
   "desktop_ui/materials.py",
   "config.py",
   "app/__init__.py",
+  "app/version.py",
   "app/db.py",
   "app/runtime.py",
   "app/services/__init__.py",

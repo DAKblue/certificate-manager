@@ -4,6 +4,8 @@ import logging
 from PySide6.QtCore import Qt, QSize, QTimer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
                              QStackedWidget, QScrollArea, QButtonGroup, QMenu)
+from app.version import APP_SHORT_NAME, APP_VERSION
+from .dialogs import AboutDialog
 from .pages import DashboardPage, CertificatePage, ReminderPage, CategoryPage, DataPage
 from .widgets import GlassFrame, ThemeSwitch, ElidedLabel, label, button, confirm, native_material, RoundedMenu, prepare_window
 from .materials import AmbientCanvas
@@ -19,7 +21,7 @@ class MainWindow(QMainWindow):
     def __init__(self, username):
         super().__init__()
         self._session_exit = False
-        self.setWindowTitle("证件管家")
+        self.setWindowTitle(f"{APP_SHORT_NAME} {APP_VERSION}")
         self.setWindowIcon(create_app_icon())
         self.setMinimumSize(1040, 680)
         self.resize(1320, 850)
@@ -34,7 +36,7 @@ class MainWindow(QMainWindow):
         self._resize_log_timer.timeout.connect(self._log_window_size)
         side = QVBoxLayout(self.sidebar); side.setContentsMargins(16,24,16,20); side.setSpacing(8)
         brand = QHBoxLayout(); icon = label(); icon.setPixmap(create_app_icon().pixmap(40,40)); brand.addWidget(icon)
-        text = QVBoxLayout(); text.setSpacing(3); text.addWidget(label("证件管家", "section")); text.addWidget(label("个人资料管理", "muted")); brand.addLayout(text); brand.addStretch()
+        text = QVBoxLayout(); text.setSpacing(3); text.addWidget(label(APP_SHORT_NAME, "section")); text.addWidget(label(APP_VERSION, "muted")); brand.addLayout(text); brand.addStretch()
         side.addLayout(brand); side.addSpacing(28)
         side.addWidget(label("我的空间", "muted")); side.addSpacing(6)
         self.nav_group = QButtonGroup(self); self.nav_buttons = []
@@ -128,10 +130,16 @@ class MainWindow(QMainWindow):
         title = menu.addAction(self.username); title.setEnabled(False)
         menu.addSeparator()
         menu.addAction("数据管理", lambda: self._navigate(4))
+        menu.addAction("关于软件", self._show_about)
         menu.addSeparator(); menu.addAction("退出登录", self._logout)
         anchor = self.account_button.mapToGlobal(self.account_button.rect().topLeft())
         anchor.setY(anchor.y()-menu.sizeHint().height()-8)
         menu.exec(anchor); self.account_button.setFocus()
+
+    def _show_about(self):
+        dialog = AboutDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _has_drafts(self):
         return self.pages[3].has_drafts()

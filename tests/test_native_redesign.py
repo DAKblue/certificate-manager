@@ -8,14 +8,14 @@ from pathlib import Path
 from unittest.mock import patch
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QImage, QColor
-from PySide6.QtWidgets import QApplication, QPushButton, QLineEdit
+from PySide6.QtWidgets import QApplication, QPushButton, QLineEdit, QFileDialog, QLabel
 from app.db import initialize_database
 from app.runtime import configure_runtime
 from app.services import certificate_service, category_service, account_service, backup_service
 from desktop_ui.theme import ThemeManager
-from desktop_ui.widgets import BusyDialog
+from desktop_ui.widgets import BusyDialog, choose_open_file, choose_open_files, choose_save_file
 from desktop_ui.pages import CategoryPage, ReminderPage, DataPage
-from desktop_ui.dialogs import CertificateDialog, CertificateDetailsDialog, LoginDialog
+from desktop_ui.dialogs import AboutDialog, CertificateDialog, CertificateDetailsDialog, LoginDialog
 from desktop_ui.window import MainWindow
 from desktop_ui.fonts import load_application_font
 
@@ -52,6 +52,42 @@ class NativeRedesignTests(unittest.TestCase):
             number="SYNTHETIC-123456", issue_date="", expiry_kind="dated",
             expiry_date=(date.today()+timedelta(days=days)).isoformat(), issuer="虚构机构",
             reminder_enabled=True, remind_days=str(remind), remark="仅测试"))
+
+    def test_about_dialog_in_both_themes(self):
+        for mode in ("light", "dark"):
+            with self.subTest(mode=mode):
+                self.theme.set_mode(mode)
+                dialog = self.keep(AboutDialog())
+                dialog.show()
+                self.app.processEvents()
+                texts = [item.text() for item in dialog.findChildren(QLabel) if item.isVisible()]
+                self.assertIn("证件管家本地电子证件管理系统", texts)
+                self.assertIn("V1.0", texts)
+                self.assertIn(str(self.paths.root), texts)
+                self.assertTrue(any("MIT" in text for text in texts))
+                dialog.close()
+
+    def test_file_pickers_use_qt_widgets_and_current_theme(self):
+        modes = QFileDialog.FileMode
+        for choose, mode, cancelled in (
+            (choose_open_files, modes.ExistingFiles, []),
+            (choose_open_file, modes.ExistingFile, ""),
+            (choose_save_file, modes.AnyFile, ""),
+        ):
+            def inspect_dialog(dialog):
+                self.assertTrue(dialog.testOption(QFileDialog.Option.DontUseNativeDialog))
+                self.assertEqual(dialog.fileMode(), mode)
+                self.assertEqual(dialog.palette().window().color(), self.app.palette().window().color())
+                self.assertEqual(dialog.font().family(), self.app.font().family())
+                if mode == modes.AnyFile:
+                    self.assertEqual(dialog.acceptMode(), QFileDialog.AcceptMode.AcceptSave)
+                    self.assertEqual(Path(dialog.selectedFiles()[0]).name, "export.csv")
+                return QFileDialog.DialogCode.Rejected
+
+            with self.subTest(mode=mode), patch.object(QFileDialog, "exec", inspect_dialog):
+                self.theme.set_mode("dark")
+                args = ("export.csv",) if mode == modes.AnyFile else ()
+                self.assertEqual(choose(None, "测试", self.paths.root, "CSV (*.csv)", *args), cancelled)
 
     def test_theme_is_persisted_only_under_runtime_root(self):
         self.theme.set_mode("dark")
@@ -138,7 +174,7 @@ class NativeRedesignTests(unittest.TestCase):
         backups = list(self.paths.backups.glob("*.zip")); self.assertEqual(len(backups), 1)
         page._export(); self.assertEqual(len(list(self.paths.exports.glob("*.csv"))), 1)
         self.record(20)
-        with patch("desktop_ui.pages.QFileDialog.getOpenFileName", return_value=(str(backups[0]), "")), patch("desktop_ui.pages.confirm", return_value=True), patch("desktop_ui.pages.QMessageBox.information"):
+        with patch("desktop_ui.pages.choose_open_file", return_value=str(backups[0])), patch("desktop_ui.pages.confirm", return_value=True), patch("desktop_ui.pages.QMessageBox.information"):
             page._restore()
         self.assertTrue(restored)
         self.assertEqual(len(certificate_service.list_certificates()), 1)

@@ -6,12 +6,12 @@ from PySide6.QtCore import Qt, QUrl, Signal, QSize, QTimer, QRectF, QEvent, QSig
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QFont, QPainterPath, QPen
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLineEdit,
     QComboBox, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QMessageBox, QDialog, QCheckBox, QListWidget, QFileDialog, QMenu, QStyledItemDelegate,
+    QMessageBox, QDialog, QCheckBox, QListWidget, QMenu, QStyledItemDelegate,
     QStyle, QStyleOptionViewItem, QSizePolicy, QBoxLayout, QFrame, QListWidgetItem)
 from app.runtime import get_runtime_paths
 from app.services import certificate_service, category_service, backup_service, data_service
 from .dialogs import CertificateDialog, CertificateDetailsDialog
-from .widgets import (label, button, card, NativeDialog, BusyDialog, confirm,
+from .widgets import (choose_open_file, label, button, card, NativeDialog, BusyDialog, confirm,
                       EmptyState, CategoryEntry, FilterBar, ElidedLabel, RoundedMenu)
 from .theme import theme
 from .icons import line_icon
@@ -848,7 +848,7 @@ class DataPage(Page):
         if item and item.data(Qt.ItemDataRole.UserRole): self._restore_path(item.data(Qt.ItemDataRole.UserRole))
 
     def _restore(self):
-        path,_=QFileDialog.getOpenFileName(self,"选择备份",str(get_runtime_paths().backups),"证件管家备份 (*.zip)")
+        path = choose_open_file(self, "选择备份", str(get_runtime_paths().backups), "证件管家备份 (*.zip)")
         if path: self._restore_path(path)
 
     def _restore_path(self,path):

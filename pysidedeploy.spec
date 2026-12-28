@@ -18,4 +18,4 @@ excluded_qml_plugins =
 
 [nuitka]
 mode = onefile
-extra_args = --quiet --noinclude-qt-translations --windows-console-mode=disable --assume-yes-for-downloads --include-data-dir=desktop_ui/assets=desktop_ui/assets
+extra_args = --quiet --noinclude-qt-translations --windows-console-mode=disable --assume-yes-for-downloads --include-data-dir=desktop_ui/assets=desktop_ui/assets --file-version=1.0.0.0 --product-version=1.0.0.0 --product-name=证件管家本地电子证件管理系统

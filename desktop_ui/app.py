@@ -6,6 +6,7 @@ import sys
 from PySide6.QtCore import QLockFile, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from app.version import APP_FULL_NAME, APP_SHORT_NAME, APP_VERSION
 from app.db import initialize_database
 from app.runtime import application_directory, configure_runtime
 from app.services.account_service import account_exists
@@ -52,7 +53,9 @@ def _initialize_data():
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("证件管家")
+    app.setApplicationName(APP_SHORT_NAME)
+    app.setApplicationDisplayName(APP_FULL_NAME)
+    app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName("CertificateManager")
     error_notice_pending = False
     def report_callback_error(error_type, value, traceback):

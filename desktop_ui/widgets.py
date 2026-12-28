@@ -4,7 +4,7 @@ import logging
 import sys
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot, Qt, QThreadPool, QSize, QTimer, QRectF
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
+from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
                              QVBoxLayout, QProgressBar, QMessageBox, QButtonGroup,
                              QSizePolicy, QWidget, QGridLayout, QToolButton, QCheckBox, QSpinBox, QAbstractSpinBox, QMenu, QApplication)
 from .theme import theme
@@ -361,6 +361,43 @@ def prepare_window(window):
         if not window.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
             window.create()
     native_material(window)
+
+
+def _choose_files(parent, title, directory, name_filter, mode, default_name=""):
+    dialog = QFileDialog(parent)
+    # Set this before configuring the dialog: never invoke the Windows shell picker.
+    dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+    dialog.setOption(QFileDialog.Option.DontUseCustomDirectoryIcons, True)
+    try:
+        dialog.setWindowTitle(title)
+        if mode == QFileDialog.FileMode.AnyFile:
+            dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setFileMode(mode)
+        dialog.setDirectory(str(directory))
+        dialog.setNameFilter(name_filter)
+        if default_name:
+            dialog.selectFile(default_name)
+        dialog.setFont(QApplication.font())
+        prepare_window(dialog)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            return dialog.selectedFiles()
+        return []
+    finally:
+        dialog.deleteLater()
+
+
+def choose_open_files(parent, title, directory, name_filter):
+    return _choose_files(parent, title, directory, name_filter, QFileDialog.FileMode.ExistingFiles)
+
+
+def choose_open_file(parent, title, directory, name_filter):
+    paths = _choose_files(parent, title, directory, name_filter, QFileDialog.FileMode.ExistingFile)
+    return paths[0] if paths else ""
+
+
+def choose_save_file(parent, title, directory, name_filter, default_name=""):
+    paths = _choose_files(parent, title, directory, name_filter, QFileDialog.FileMode.AnyFile, default_name)
+    return paths[0] if paths else ""
 
 
 def _existing_window_handle(window):

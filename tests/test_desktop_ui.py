@@ -1,4 +1,4 @@
-"""Focused tests for native UI calculations that are not covered by web-flow tests."""
+"""Focused tests for native UI calculations."""
 
 import os
 import tempfile

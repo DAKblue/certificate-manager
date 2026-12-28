@@ -40,7 +40,7 @@ py -3.12 -m venv .venv
 
 开发入口为 `desktop_main.py`。`build_release.ps1` 使用项目虚拟环境和 `pysidedeploy.spec` 构建单文件程序；构建输出位于 `dist/`。若程序仍在运行，构建脚本会暂存新版本；正常退出程序后运行 `promote_release.ps1` 完成替换。
 
-`app/web.py`、`app/routes/`、`app/templates/` 和 `app/static/` 是保留的历史 Flask 回归适配代码，仅供相关测试使用。桌面入口不加载它们，也不启动本地 Web 服务。
+桌面端直接调用本地服务，不启动 Web 服务。业务回归测试使用临时目录中的 SQLite 数据库。
 
 ## 项目文档
 
@@ -50,6 +50,6 @@ py -3.12 -m venv .venv
 
 ## 许可证
 
-本项目原创代码采用 MIT License，见仓库根目录 [`LICENSE`](LICENSE)。PySide6/Qt、Werkzeug、Flask、Nuitka 等第三方组件仍适用各自的许可证，详见 [`docs/THIRD_PARTY_NOTICES.md`](docs/THIRD_PARTY_NOTICES.md)。MIT 许可不替代这些第三方组件的许可证要求。
+本项目原创代码采用 MIT License，见仓库根目录 [`LICENSE`](LICENSE)。PySide6/Qt、Werkzeug、cryptography、Nuitka 等第三方组件仍适用各自的许可证，详见 [`docs/THIRD_PARTY_NOTICES.md`](docs/THIRD_PARTY_NOTICES.md)。MIT 许可不替代这些第三方组件的许可证要求。
 
 应用内置华为官方原始 HarmonyOS Sans SC 可变字库，不在 Windows 中安装字体。字库使用其随附许可，见 `desktop_ui/assets/fonts/LICENSE.txt`；构建时将字库打入 EXE，并把许可复制到 `dist/licenses/HarmonyOS-Sans.txt`。

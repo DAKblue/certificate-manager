@@ -92,11 +92,8 @@ def connect_db(path=None):
         connection.close()
 
 
-def initialize_database(app=None, *, database_path=None, schema_version=None):
-    """Initialize the shared SQLite schema without requiring a Flask context."""
-    if app is not None:
-        database_path = database_path or app.config["DATABASE"]
-        schema_version = schema_version or app.config["SCHEMA_VERSION"]
+def initialize_database(*, database_path=None, schema_version=None):
+    """Initialize the SQLite schema in the selected runtime directory."""
     database_path = database_path or get_runtime_paths().database
     schema_version = schema_version or config.SCHEMA_VERSION
 

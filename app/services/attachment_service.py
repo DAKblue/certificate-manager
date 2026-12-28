@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,7 +60,34 @@ def _matches_file_signature(extension, header):
     return False
 
 
+def _file_digest(stream):
+    digest = hashlib.sha256()
+    while chunk := stream.read(65536):
+        digest.update(chunk)
+    return digest.digest()
+
+
+def _is_duplicate(connection, certificate_id, name, size, root, stream):
+    matches = connection.execute(
+        """SELECT relative_path FROM attachments
+           WHERE certificate_id = ? AND original_name = ? AND size_bytes = ?""",
+        (certificate_id, name, size),
+    ).fetchall()
+    if not matches:
+        return False
+    digest = _file_digest(stream)
+    stream.seek(0)
+    for row in matches:
+        candidate = (root / row["relative_path"]).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            with candidate.open("rb") as existing:
+                if digest == _file_digest(existing):
+                    return True
+    return False
+
+
 def save_upload(certificate_id, uploaded_file):
+    """Return False for an identical same-name attachment, True after saving."""
     if not uploaded_file or not uploaded_file.filename:
         raise ValueError("请选择要添加的附件。")
     original_name = _safe_display_name(uploaded_file.filename)
@@ -90,11 +118,14 @@ def save_upload(certificate_id, uploaded_file):
 
     try:
         with connect_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             certificate = connection.execute(
                 "SELECT id FROM certificates WHERE id = ?", (certificate_id,)
             ).fetchone()
             if not certificate:
                 raise ValueError("证件记录不存在。")
+            if _is_duplicate(connection, certificate_id, original_name, size, root, stream):
+                return False
             count = connection.execute(
                 "SELECT COUNT(*) FROM attachments WHERE certificate_id = ?",
                 (certificate_id,),
@@ -123,6 +154,7 @@ def save_upload(certificate_id, uploaded_file):
         if destination.exists():
             destination.unlink()
         raise
+    return True
 
 
 def delete_attachment(attachment_id):
