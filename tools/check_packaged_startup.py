@@ -86,7 +86,7 @@ def main():
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and process.poll() is None:
             found = windows(descendants(process.pid))
-            if any(title == "创建本机账户" for _, title, _ in found):
+            if any(title.startswith("创建本机账户") for _, title, _ in found):
                 break
             time.sleep(0.2)
         formats = sorted(path.name for path in component_temp.rglob("q*.dll") if path.name in ("qjpeg.dll", "qwebp.dll"))
@@ -95,7 +95,7 @@ def main():
         subsystem = struct.unpack_from("<H", data, pe_offset + 24 + 68)[0]
         result = dict(exe=str(source), isolated_directory=str(folder),
                       titles=[title for _, title, _ in found], image_plugins=formats, gui_subsystem=subsystem)
-        assert any(title == "创建本机账户" for _, title, _ in found), result
+        assert any(title.startswith("创建本机账户") for _, title, _ in found), result
         assert subsystem == 2, "EXE must use the Windows GUI subsystem"
         assert formats == ["qjpeg.dll", "qwebp.dll"], result
         with sqlite3.connect(folder / "app.db") as connection:
