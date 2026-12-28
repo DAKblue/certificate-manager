@@ -144,6 +144,11 @@ def main():
                 ("edit", CertificateDialog(categories)),
                 ("detail", CertificateDetailsDialog(ids[0])),
             ]:
+                if name == "about":
+                    from PySide6.QtWidgets import QLabel
+                    for lbl in dialog.findChildren(QLabel):
+                        if str(paths.root) in lbl.text():
+                            lbl.setText(r"D:\证件管家")
                 dialog.show(); app.processEvents()
                 dialog.grab().save(str(output / f"{mode}-{name}.png"))
                 if name == "edit":

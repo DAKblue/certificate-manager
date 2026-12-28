@@ -9,8 +9,10 @@ Outputs into build/soft-copyright-v1.0/ (git-ignored):
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import sys
+import unicodedata
 from pathlib import Path
 
 from docx import Document
@@ -155,16 +157,35 @@ def collect_desktop_source_files() -> list[Path]:
     return ordered
 
 
-def _wrap_code_line(line: str, max_chars: int = 94) -> list[str]:
+def _char_cols(ch: str) -> int:
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _display_width(text: str) -> int:
+    return sum(_char_cols(ch) for ch in text)
+
+
+def _wrap_code_line(line: str, max_cols: int = 86) -> list[str]:
+    """Wrap strictly by East-Asian display column width so Word never soft-wraps."""
     clean = line.replace("\t", "    ").rstrip("\r\n")
-    if len(clean) <= max_chars:
+    if _display_width(clean) <= max_cols:
         return [clean]
-    parts = []
-    while len(clean) > max_chars:
-        parts.append(clean[:max_chars])
-        clean = "    " + clean[max_chars:]
-    if clean.strip():
-        parts.append(clean)
+    parts: list[str] = []
+    cur: list[str] = []
+    cur_cols = 0
+    for ch in clean:
+        w = _char_cols(ch)
+        if cur and cur_cols + w > max_cols:
+            parts.append("".join(cur))
+            cur = ["    ", ch]
+            cur_cols = 4 + w
+        else:
+            cur.append(ch)
+            cur_cols += w
+    if cur:
+        tail = "".join(cur)
+        if tail.strip():
+            parts.append(tail)
     return parts
 
 
@@ -175,16 +196,14 @@ def build_source_code_docx() -> dict:
     non_empty_lines = 0
 
     for path in files:
-        rel = path.relative_to(ROOT).as_posix()
         raw_lines = path.read_text(encoding="utf-8").splitlines()
         raw_total_lines += len(raw_lines)
         non_empty = [ln for ln in raw_lines if ln.strip()]
         non_empty_lines += len(non_empty)
         if not non_empty:
             continue
-        all_lines.append(f"# ===== File: {rel} =====")
         for ln in non_empty:
-            all_lines.extend(_wrap_code_line(ln))
+            all_lines.extend(_wrap_code_line(ln, max_cols=86))
 
     needed = TOTAL_CODE_PAGES * LINES_PER_PAGE
     if len(all_lines) >= needed:
@@ -197,7 +216,7 @@ def build_source_code_docx() -> dict:
         selection_mode = f"不足60页提交全部（共 {len(selected)} 行）"
 
     doc = Document()
-    _configure_a4_and_header(doc, margin_tb_cm=1.6, margin_lr_cm=1.5, header_page_num=True)
+    _configure_a4_and_header(doc, margin_tb_cm=1.5, margin_lr_cm=1.5, header_page_num=True)
 
     pages = [selected[i : i + LINES_PER_PAGE] for i in range(0, len(selected), LINES_PER_PAGE)]
     for page_idx, page_lines in enumerate(pages):
@@ -205,7 +224,7 @@ def build_source_code_docx() -> dict:
         pf = p.paragraph_format
         pf.space_before = Pt(0)
         pf.space_after = Pt(0)
-        pf.line_spacing = Pt(11.2)
+        pf.line_spacing = Pt(11.0)
         run = p.add_run("\n".join(page_lines))
         _set_run_font(run, east_asia="宋体", ascii_font="Consolas", size_pt=8.5, color=RGBColor(0x11, 0x18, 0x27))
         if page_idx < len(pages) - 1:
@@ -213,6 +232,7 @@ def build_source_code_docx() -> dict:
 
     out = OUTPUT_DIR / f"01_源代码鉴别材料_{APP_FULL_NAME}_{APP_VERSION}.docx"
     doc.save(out)
+    max_width = max((_display_width(ln) for ln in selected), default=0)
     return {
         "path": out,
         "source_file_count": len(files),
@@ -221,6 +241,7 @@ def build_source_code_docx() -> dict:
         "rendered_code_lines": len(all_lines),
         "submitted_lines": len(selected),
         "submitted_pages": len(pages),
+        "max_visual_cols": max_width,
         "selection_mode": selection_mode,
     }
 
@@ -327,7 +348,7 @@ def _add_figure(doc: Document, filename: str, caption: str, width_cm: float = 14
     return True
 
 
-def _add_cover(doc: Document, doc_title: str, subtitle: str):
+def _add_cover(doc: Document, doc_title: str, subtitle: str, author: str):
     for _ in range(3):
         doc.add_paragraph()
     p1 = doc.add_paragraph()
@@ -357,7 +378,7 @@ def _add_cover(doc: Document, doc_title: str, subtitle: str):
             ["软件全称", APP_FULL_NAME],
             ["软件简称", APP_SHORT_NAME],
             ["版本号", f"{APP_VERSION}（语义版本 {APP_SEMVER}）"],
-            ["著作权人", f"{COPYRIGHT_HOLDER}（个人）"],
+            ["著作权人", author],
             ["运行平台", "Windows 10 / Windows 11（64 位桌面端）"],
             ["开发语言与框架", "Python 3.12 / PySide6（Qt 6 Widgets）/ SQLite"],
             ["文档编制日期", dt.date.today().isoformat()],
@@ -366,10 +387,10 @@ def _add_cover(doc: Document, doc_title: str, subtitle: str):
     doc.add_page_break()
 
 
-def build_user_manual_docx() -> dict:
+def build_user_manual_docx(author: str) -> dict:
     doc = Document()
     _configure_a4_and_header(doc, margin_tb_cm=2.2, margin_lr_cm=2.2)
-    _add_cover(doc, "软件操作说明书", "本说明书对应软件冻结版本 V1.0，界面插图均采用脱敏虚构演示数据生成")
+    _add_cover(doc, "软件操作说明书", "本说明书对应软件冻结版本 V1.0，界面插图均采用脱敏虚构演示数据生成", author)
 
     figures_inserted = 0
 
@@ -535,10 +556,10 @@ def build_user_manual_docx() -> dict:
     return {"path": out, "figures_inserted": figures_inserted}
 
 
-def build_design_spec_docx() -> dict:
+def build_design_spec_docx(author: str) -> dict:
     doc = Document()
     _configure_a4_and_header(doc, margin_tb_cm=2.2, margin_lr_cm=2.2)
-    _add_cover(doc, "软件设计说明书", "总体架构、数据模型、加密与图形合成核心算法及可靠性设计文档")
+    _add_cover(doc, "软件设计说明书", "总体架构、数据模型、加密与图形合成核心算法及可靠性设计文档", author)
 
     _add_h1(doc, "1. 总体架构设计")
     _add_body(
@@ -648,13 +669,20 @@ def build_checklist_md(code_info: dict, manual_info: dict, design_info: dict) ->
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate V1.0 Soft-Copyright deliverables.")
+    parser.add_argument(
+        "--author",
+        default="【提交前请替换为身份证真实姓名】（个人）",
+        help="Copyright holder legal name printed on cover tables.",
+    )
+    args = parser.parse_args()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     code_info = build_source_code_docx()
-    manual_info = build_user_manual_docx()
-    design_info = build_design_spec_docx()
+    manual_info = build_user_manual_docx(args.author)
+    design_info = build_design_spec_docx(args.author)
     checklist = build_checklist_md(code_info, manual_info, design_info)
     print(f"Generated soft-copyright deliverables in: {OUTPUT_DIR}")
-    print(f"  1) {code_info['path'].name} ({code_info['submitted_pages']} pages, {code_info['submitted_lines']} lines)")
+    print(f"  1) {code_info['path'].name} ({code_info['submitted_pages']} pages, {code_info['submitted_lines']} lines, max_cols={code_info['max_visual_cols']})")
     print(f"  2) {manual_info['path'].name} ({manual_info['figures_inserted']} figures)")
     print(f"  3) {design_info['path'].name}")
     print(f"  4) {checklist.name}")
