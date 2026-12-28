@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import base64
 import hashlib
 import os
+import secrets
 import threading
 
 from cryptography.exceptions import InvalidTag
@@ -12,8 +13,24 @@ from ..runtime import get_runtime_paths
 
 FILE_MAGIC = b"CMENC1\x00\x00"
 PREFIX = "enc:v1:"
+RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+RECOVERY_LENGTH = 24
 _lock = threading.RLock()
 _key = _database = None
+
+
+def generate_recovery_key() -> str:
+    """Generate a 24-char Crockford-style recovery key (120-bit entropy)."""
+    chars = "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(RECOVERY_LENGTH))
+    return "-".join(chars[i : i + 4] for i in range(0, RECOVERY_LENGTH, 4))
+
+
+def normalize_recovery_key(raw: str) -> str:
+    """Normalize user-entered recovery key, tolerating spaces, hyphens, and case."""
+    cleaned = "".join(ch for ch in (raw or "").upper() if ch not in " -\t\r\n")
+    if len(cleaned) != RECOVERY_LENGTH or any(ch not in RECOVERY_ALPHABET for ch in cleaned):
+        raise ValueError("紧急恢复密钥格式不正确，应为 24 位字母与数字组合。")
+    return "-".join(cleaned[i : i + 4] for i in range(0, RECOVERY_LENGTH, 4))
 
 
 def generate_salt() -> bytes:

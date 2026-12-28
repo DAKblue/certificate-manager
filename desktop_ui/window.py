@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
 from app.version import APP_SHORT_NAME, APP_VERSION
 from PySide6.QtGui import QKeySequence, QShortcut
 from app.services import account_service, certificate_service
-from .dialogs import AboutDialog, ChangePasswordDialog
+from .dialogs import AboutDialog, ChangePasswordDialog, RecoveryKeyDialog, RegenerateRecoveryKeyDialog
 from .pages import DashboardPage, CertificatePage, ReminderPage, CategoryPage, DataPage
 from .widgets import clipboard_guard, GlassFrame, ThemeSwitch, ElidedLabel, label, button, confirm, native_material, RoundedMenu, prepare_window
 from .materials import AmbientCanvas
@@ -213,6 +213,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction("数据管理", lambda: self._navigate(4))
         menu.addAction("修改密码", self._change_password)
+        menu.addAction("紧急恢复密钥", self._manage_recovery_key)
         menu.addAction("锁定应用 (Ctrl+L)", self._relaunch_for_login)
         menu.addAction("关于软件", self._show_about)
         menu.addSeparator(); menu.addAction("退出登录", self._logout)
@@ -224,6 +225,17 @@ class MainWindow(QMainWindow):
         dialog = ChangePasswordDialog(self)
         dialog.exec()
         dialog.deleteLater()
+
+    def _manage_recovery_key(self):
+        prompt = RegenerateRecoveryKeyDialog(self)
+        if prompt.exec() == prompt.DialogCode.Accepted and prompt.recovery_key:
+            key = prompt.recovery_key
+            prompt.deleteLater()
+            viewer = RecoveryKeyDialog(key, initial=False, parent=self)
+            viewer.exec()
+            viewer.deleteLater()
+        else:
+            prompt.deleteLater()
 
     def _show_about(self):
         dialog = AboutDialog(self)

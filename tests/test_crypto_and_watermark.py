@@ -28,7 +28,13 @@ from app.services.watermark_service import (
     export_watermarked_pdf,
     export_watermarked_png,
 )
-from desktop_ui.dialogs import ChangePasswordDialog
+from desktop_ui.dialogs import (
+    ChangePasswordDialog,
+    ForgotPasswordDialog,
+    LoginDialog,
+    RecoveryKeyDialog,
+    RegenerateRecoveryKeyDialog,
+)
 from desktop_ui.theme import ThemeManager
 from desktop_ui.watermark_dialog import WatermarkExportDialog, decode_image
 
@@ -199,6 +205,68 @@ class CryptoAndWatermarkTests(unittest.TestCase):
             wm_dlg.deleteLater()
             pwd_dlg = ChangePasswordDialog()
             pwd_dlg.deleteLater()
+
+    def test_recovery_key_reset_preserves_encrypted_data_and_prefills_username(self):
+        recovery_key = account_service.create_account("alice", "OriginalPass1!")
+        self.assertTrue(account_service.has_recovery_key())
+        self.assertEqual(len(recovery_key.replace("-", "")), 24)
+
+        cert_id = certificate_service.save_certificate(self._sample_form(number="REC-8888", remark="恢复验证备注"))
+        png_bytes = _make_png_bytes(color="#EF4444")
+        attachment_service.save_upload(cert_id, _BytesUpload("id.png", png_bytes))
+        att_id = attachment_service.list_for_certificate(cert_id)[0]["id"]
+
+        # Login dialog auto-prefills existing local username
+        login = LoginDialog(setup=False)
+        self.assertEqual(login.username_edit.text(), "alice")
+        self.assertIsNotNone(login.forgot_button)
+        login.deleteLater()
+
+        # Lock session and reset password using recovery key (tolerant of lowercase/spaces/no hyphens)
+        account_service.lock_session()
+        noisy_key = "  " + recovery_key.replace("-", " ").lower() + "  "
+        recovered_user = account_service.reset_password_with_recovery_key(noisy_key, "RecoveredPass9!")
+        self.assertEqual(recovered_user, "alice")
+        self.assertTrue(crypto_service.has_session_key())
+
+        # Data and encrypted attachment remain 100% intact
+        loaded = certificate_service.get_certificate(cert_id)
+        self.assertEqual(loaded["number"], "REC-8888")
+        self.assertEqual(loaded["remark"], "恢复验证备注")
+        _, decrypted = attachment_service.read_attachment_bytes(att_id)
+        self.assertEqual(decrypted, png_bytes)
+
+        # Old password rejected, new password works
+        account_service.lock_session()
+        self.assertIsNone(account_service.authenticate("alice", "OriginalPass1!"))
+        self.assertIsNotNone(account_service.authenticate("alice", "RecoveredPass9!"))
+
+        # Regenerate recovery key invalidates old key and works with new key
+        new_key = account_service.regenerate_recovery_key("RecoveredPass9!")
+        self.assertNotEqual(new_key, recovery_key)
+        account_service.lock_session()
+        with self.assertRaisesRegex(ValueError, "紧急恢复密钥不正确"):
+            account_service.reset_password_with_recovery_key(recovery_key, "AnotherPass1!")
+        self.assertEqual(
+            account_service.reset_password_with_recovery_key(new_key, "FinalPass77!"),
+            "alice",
+        )
+
+        # Last-resort wipe creates before-reset backup and removes account
+        backup_path = account_service.reset_account_and_wipe_data()
+        self.assertTrue(backup_path.is_file())
+        self.assertFalse(account_service.account_exists())
+        self.assertFalse(crypto_service.has_session_key())
+
+        # New dialogs instantiate cleanly in both themes
+        for mode in ("light", "dark"):
+            self.app.theme_manager.set_mode(mode)
+            for dlg in (
+                RecoveryKeyDialog(new_key, initial=True),
+                ForgotPasswordDialog(),
+                RegenerateRecoveryKeyDialog(),
+            ):
+                dlg.deleteLater()
 
 
 if __name__ == "__main__":

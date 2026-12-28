@@ -412,6 +412,14 @@ def build_user_manual_docx() -> dict:
     )
     if _add_figure(doc, "light-setup.png", "图 2-1 首次运行创建本机账户界面（浅色主题）", width_cm=9.2):
         figures_inserted += 1
+    _add_body(
+        doc,
+        "首次创建账户完成后，系统自动生成一组 24 位离线「紧急恢复密钥」（采用去除易混淆字符的 120 位高熵字母数字组合，按 6 组 4 位显示），并弹出「保存紧急恢复密钥」窗口。用户可一键复制或导出为本地文本凭证离线保管；日后若遗忘登录密码，在登录界面点击「忘记密码？」输入该恢复密钥即可零数据丢失重设主密码。登录界面亦会自动预填当前本机用户名，免去记忆账户名的麻烦。"
+    )
+    if _add_figure(doc, "light-recovery-key.png", "图 2-2 首次建号生成的 24 位紧急恢复密钥凭证窗口", width_cm=10.2):
+        figures_inserted += 1
+    if _add_figure(doc, "dark-forgot.png", "图 2-3 登录页忘记密码与离线恢复密钥重设弹窗（深色主题）", width_cm=10.2):
+        figures_inserted += 1
 
     _add_h1(doc, "3. 总览仪表盘与过期预警")
     _add_body(
@@ -575,7 +583,7 @@ def build_design_spec_docx() -> dict:
         doc,
         "针对本地证件隐私保护需求，app/services/crypto_service.py 与 account_service.py 联合实现了两层信封加密（Envelope Encryption）机制："
     )
-    _add_bullet(doc, "密钥派生与信封包裹", "首次建号时通过密码学安全随机源生成 16 字节 salt 与 32 字节随机数据加密密钥 DEK；以用户主密码配合 PBKDF2-HMAC-SHA256（310,000 次迭代）派生 32 字节密钥加密密钥 KEK，再以 AES-256-GCM（12 字节随机 Nonce）加密包裹 DEK 存入 wrapped_dek。修改密码时仅需解包原 DEK 并以新 KEK 重新包裹，无需重写海量历史证件与附件。")
+    _add_bullet(doc, "密钥派生、信封包裹与双密钥离线恢复", "首次建号时通过密码学安全随机源生成 16 字节 salt 与 32 字节随机数据加密密钥 DEK；以用户主密码配合 PBKDF2-HMAC-SHA256（310,000 次迭代）派生 32 字节密钥加密密钥 KEK，再以 AES-256-GCM（12 字节随机 Nonce）加密包裹 DEK 存入 wrapped_dek；同时生成 24 位 Crockford 去歧义紧急恢复密钥（120 位熵），独立派生密钥包裹第二份 DEK 存入 recovery_wrapped_dek。修改密码或遗忘密码通过恢复密钥重设时，均仅需解包原 DEK 并重新包裹，无需重写海量历史证件与附件。")
     _add_bullet(doc, "字段与附件透明加解密", "证件编号与备注采用带版本前缀 enc:v1:<base64(nonce||ciphertext||tag)> 的认证加密格式；磁盘附件采用 8 字节魔数头 CMENC1\\x00\\x00 叠加 12 字节 Nonce 与 AAD 认证密文落盘。读取路径对无前缀/无魔数头的历史明文记录具备向下兼容能力，且旧版账户（encryption_version=0）在首次验证通过后自动在事务内完成透明升级。")
     _add_bullet(doc, "会话隔离与写保护守卫", "DEK 仅以线程安全 RLock 驻留当前进程内存并绑定当前数据库路径；锁屏（Ctrl+L）、退出登录、恢复备份或关闭程序时立即执行 clear_session_key() 清零。写入守卫 writing(connection) 严格阻止在已加密数据库处于锁定态时意外降级写入明文。附件去重在内存中对既有文件解密后计算 SHA-256，图片预览通过 QBuffer 内存流解码，不落盘明文图片。")
     _add_bullet(doc, "登录节流与剪贴板保护", "登录认证维护进程级连续失败计数，连续失败达 5 次触发 30 秒只读锁定期；ClipboardGuard 在复制敏感证件编号后启动 30 秒单次定时器，到期比对剪贴板内容一致时自动清空。")

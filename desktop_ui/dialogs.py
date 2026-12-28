@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 from app.version import APP_FULL_NAME, APP_VERSION, COPYRIGHT_NOTICE
 from app.runtime import get_runtime_paths
 from app.services import account_service, attachment_service, certificate_service, category_service, template_service
-from .widgets import ElidedLabel, copy_number, choose_open_files, NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
+from .widgets import ElidedLabel, copy_number, choose_open_files, choose_save_file, show_toast, NativeDialog, ThemeSwitch, BusyDialog, label, button, confirm, FieldGrid, card, ToggleSwitch, DaysStepper, SegmentChoice
 from .icons import create_app_icon, line_icon
 from .theme import theme
 from .watermark_dialog import WatermarkExportDialog, decode_image
@@ -65,11 +65,266 @@ class AboutDialog(NativeDialog):
         layout.addWidget(button("关闭", self.accept, "primary"), 0, Qt.AlignmentFlag.AlignRight)
 
 
+class RecoveryKeyDialog(NativeDialog):
+    """Display a 24-character offline emergency recovery key for copying or saving."""
+
+    def __init__(self, recovery_key: str, *, initial: bool = False, parent=None):
+        super().__init__(parent)
+        self.recovery_key = recovery_key
+        self.setWindowTitle("保存紧急恢复密钥" if initial else "新的紧急恢复密钥")
+        self.setWindowIcon(create_app_icon())
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(14)
+        layout.addWidget(label("请妥善保存紧急恢复密钥", "heading"))
+        desc = (
+            "本软件采用本地加密存储且无云端找回服务。若日后忘记登录密码，可使用下方 24 位紧急恢复密钥零损重设密码并保留全部证件资料。"
+            if initial
+            else "已生成新的 24 位紧急恢复密钥，旧的恢复密钥同时失效。请立即复制或保存至安全介质。"
+        )
+        layout.addWidget(label(desc, "muted"))
+
+        key_card, key_layout = card()
+        key_layout.setContentsMargins(20, 18, 20, 18)
+        key_layout.setSpacing(8)
+        key_layout.addWidget(label("24 位紧急恢复密钥（离线凭证）", "fieldLabel"))
+        self.key_label = label(recovery_key, "section")
+        self.key_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.key_label.setStyleSheet("font-family: Consolas, 'Courier New', monospace; font-size: 18px; letter-spacing: 1px;")
+        key_layout.addWidget(self.key_label)
+        layout.addWidget(key_card)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(10)
+        copy_btn = button("复制恢复密钥", self._copy)
+        copy_btn.setIcon(line_icon("copy", theme().colors["accent"]))
+        save_btn = button("导出恢复凭证 (.txt)…", self._save_file)
+        tools.addWidget(copy_btn)
+        tools.addWidget(save_btn)
+        tools.addStretch()
+        layout.addLayout(tools)
+
+        self.feedback = label("", "notice")
+        self.feedback.hide()
+        layout.addWidget(self.feedback)
+
+        layout.addWidget(label("提示：此密钥仅展示这一次，请勿与加密数据库存放在同一公开位置。", "muted"))
+        done_btn = button("我已妥善保存，进入应用" if initial else "我已妥善保存", self.accept, "primary")
+        done_btn.setDefault(True)
+        layout.addWidget(done_btn, 0, Qt.AlignmentFlag.AlignRight)
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.recovery_key)
+        self.feedback.setText("已复制到剪贴板，请尽快粘贴至离线备忘或打印保管。")
+        self.feedback.show()
+        show_toast(self, "紧急恢复密钥已复制")
+
+    def _save_file(self):
+        default_name = f"证件管家-紧急恢复密钥-{date.today().isoformat()}.txt"
+        chosen = choose_save_file(
+            self,
+            "保存紧急恢复密钥凭证",
+            str(get_runtime_paths().exports),
+            "文本文件 (*.txt)",
+            default_name,
+        )
+        if not chosen:
+            return
+        path = Path(chosen)
+        if path.suffix.lower() != ".txt":
+            path = path.with_suffix(".txt")
+        content = (
+            f"{APP_FULL_NAME}（{APP_VERSION}）紧急恢复密钥凭证\n"
+            f"生成日期：{date.today().isoformat()}\n"
+            f"本机账户：{account_service.current_username() or ''}\n"
+            f"紧急恢复密钥：{self.recovery_key}\n\n"
+            "使用说明：若忘记登录密码，在登录界面点击「忘记密码？」，输入上述 24 位密钥即可重设密码并保留全部证件与加密附件。\n"
+            "安全提示：请妥善离线保管此凭证，切勿随意转发他人。\n"
+        )
+        try:
+            path.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "保存失败", f"无法写入恢复凭证文件：\n{exc}")
+            return
+        self.feedback.setText(f"恢复凭证已保存至：{path}")
+        self.feedback.show()
+
+
+class RegenerateRecoveryKeyDialog(NativeDialog):
+    """Verify current password before generating a fresh emergency recovery key."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.recovery_key = None
+        self.setWindowTitle("紧急恢复密钥")
+        self.setMinimumWidth(460)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(14)
+        layout.addWidget(label("生成新的紧急恢复密钥", "heading"))
+        has_key = account_service.has_recovery_key()
+        tip = (
+            "生成新密钥后，此前保存的旧恢复密钥将立即失效。"
+            if has_key
+            else "当前账户尚未配置紧急恢复密钥（例如从旧版本升级而来），建议立即生成并离线保管。"
+        )
+        layout.addWidget(label(tip, "muted"))
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setPlaceholderText("输入当前登录密码以验证身份")
+        action = self.password_edit.addAction(
+            line_icon("eye", theme().colors["muted"]), QLineEdit.ActionPosition.TrailingPosition
+        )
+        action.setCheckable(True)
+        action.setText("显示密码")
+        action.toggled.connect(lambda visible, f=self.password_edit, a=action: LoginDialog._toggle_password(self, f, a, visible))
+        form.addRow("当前密码", self.password_edit)
+        layout.addLayout(form)
+        self.error_label = label("", "error")
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button("取消", self.reject))
+        submit = button("验证并生成密钥", self._submit, "primary")
+        submit.setDefault(True)
+        row.addWidget(submit)
+        layout.addLayout(row)
+        self.password_edit.setFocus()
+
+    def _submit(self):
+        pwd = self.password_edit.text()
+        self.error_label.hide()
+        key, error = BusyDialog(self, "正在生成恢复密钥", lambda: account_service.regenerate_recovery_key(pwd)).execute()
+        if error:
+            self.error_label.setText(error)
+            self.error_label.show()
+            return
+        self.recovery_key = key
+        self.password_edit.clear()
+        self.accept()
+
+
+class ForgotPasswordDialog(NativeDialog):
+    """Offline password reset via 24-char recovery key, plus last-resort wipe & recreate."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.mode = None  # "recovered" or "wiped"
+        self.username = None
+        self.setWindowTitle("找回或重置密码")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(14)
+        layout.addWidget(label("忘记登录密码？", "heading"))
+        current = account_service.current_username()
+        prefix = f"当前本机账户：{current}。" if current else ""
+        layout.addWidget(label(f"{prefix}本软件无云端账号体系，请通过离线恢复密钥重置密码。", "muted"))
+
+        recover_card, rl = card()
+        rl.addWidget(label("方式一：使用 24 位紧急恢复密钥重设（保留全部数据）", "section"))
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        form.setSpacing(10)
+        self.key_edit = QLineEdit()
+        self.key_edit.setPlaceholderText("XXXX-XXXX-XXXX-XXXX-XXXX-XXXX（忽略大小写与连字符）")
+        self.new_edit = QLineEdit()
+        self.new_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.new_edit.setPlaceholderText("至少 8 个字符")
+        self.confirm_edit = QLineEdit()
+        self.confirm_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm_edit.setPlaceholderText("再次输入新密码")
+        for field in (self.new_edit, self.confirm_edit):
+            action = field.addAction(
+                line_icon("eye", theme().colors["muted"]), QLineEdit.ActionPosition.TrailingPosition
+            )
+            action.setCheckable(True)
+            action.setText("显示密码")
+            action.toggled.connect(lambda visible, f=field, a=action: LoginDialog._toggle_password(self, f, a, visible))
+        form.addRow("紧急恢复密钥", self.key_edit)
+        form.addRow("新密码", self.new_edit)
+        form.addRow("确认新密码", self.confirm_edit)
+        rl.addLayout(form)
+        self.error_label = label("", "error")
+        self.error_label.hide()
+        rl.addWidget(self.error_label)
+        recover_btn = button("验证恢复密钥并重设密码", self._recover, "primary")
+        recover_btn.setDefault(True)
+        rl.addWidget(recover_btn, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addWidget(recover_card)
+
+        wipe_card, wl = card()
+        wl.addWidget(label("方式二：若密码与恢复密钥均已遗失", "section"))
+        wl.addWidget(label("可清空当前数据并重新创建本机账户。清空前会自动在 backups/ 目录保留一份 before-reset 快照。", "muted"))
+        wipe_btn = button("清空数据并重建账户…", self._wipe, "danger")
+        wl.addWidget(wipe_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(wipe_card)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        footer.addWidget(button("返回登录", self.reject))
+        layout.addLayout(footer)
+        self.key_edit.setFocus()
+
+    def _recover(self):
+        self.error_label.hide()
+        key = self.key_edit.text()
+        new_pwd = self.new_edit.text()
+        if new_pwd != self.confirm_edit.text():
+            self.error_label.setText("两次输入的新密码不一致。")
+            self.error_label.show()
+            return
+        username, error = BusyDialog(
+            self, "正在验证恢复密钥", lambda: account_service.reset_password_with_recovery_key(key, new_pwd)
+        ).execute()
+        if error:
+            self.error_label.setText(error)
+            self.error_label.show()
+            return
+        self.mode = "recovered"
+        self.username = username
+        self.new_edit.clear()
+        self.confirm_edit.clear()
+        self.accept()
+
+    def _wipe(self):
+        if not confirm(
+            self,
+            "确认清空数据并重建账户？",
+            "此操作将清除当前证件、附件与账户记录，并返回首次建号界面。\n操作前会自动在 backups/ 中保存一份加密快照（before-reset）。",
+            "确认清空并重建",
+            True,
+        ):
+            return
+        backup_path, error = BusyDialog(
+            self, "正在备份并重置本机账户", account_service.reset_account_and_wipe_data
+        ).execute()
+        if error:
+            self.error_label.setText(error)
+            self.error_label.show()
+            return
+        QMessageBox.information(
+            self,
+            "账户已重置",
+            f"原资料已归档至备份文件：\n{backup_path}\n\n现在可以创建全新的本机账户。",
+        )
+        self.mode = "wiped"
+        self.accept()
+
+
 class LoginDialog(NativeDialog):
     def __init__(self, *, setup=False, parent=None):
         super().__init__(parent)
         self.setup = setup
         self.username = None
+        self.recovery_key = None
+        self.relaunch_setup = False
         self.setWindowTitle("创建本机账户" if setup else "登录证件管家")
         self.setFixedWidth(480)
         layout = QVBoxLayout(self)
@@ -121,8 +376,36 @@ class LoginDialog(NativeDialog):
         self.submit_button = button("创建账户并进入" if setup else "登录", self._submit, "primary")
         self.submit_button.setDefault(True)
         layout.addWidget(self.submit_button)
-        layout.addWidget(label("本机账户 · 数据保存在程序所在文件夹\n编号、备注和新增附件加密保存，请妥善保管密码与备份。", "muted"))
-        self.username_edit.setFocus()
+        self.forgot_button = None
+        if not setup:
+            forgot_row = QHBoxLayout()
+            forgot_row.setContentsMargins(0, 0, 0, 0)
+            forgot_row.addStretch()
+            self.forgot_button = button("忘记密码？", self._forgot_password, "quiet")
+            forgot_row.addWidget(self.forgot_button)
+            layout.addLayout(forgot_row)
+        layout.addWidget(label("本机账户 · 数据保存在程序所在文件夹\n编号、备注和新增附件加密保存，请妥善保管密码与恢复密钥。", "muted"))
+        if not setup:
+            existing_user = account_service.current_username()
+            if existing_user:
+                self.username_edit.setText(existing_user)
+                self.password_edit.setFocus()
+            else:
+                self.username_edit.setFocus()
+        else:
+            self.username_edit.setFocus()
+
+    def _forgot_password(self):
+        dialog = ForgotPasswordDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            if dialog.mode == "recovered":
+                self.username = dialog.username
+                self.password_edit.clear()
+                self.accept()
+            elif dialog.mode == "wiped":
+                self.relaunch_setup = True
+                self.reject()
+        dialog.deleteLater()
 
     def _password_icons(self):
         for action in self._password_actions:
@@ -152,20 +435,20 @@ class LoginDialog(NativeDialog):
 
         def authenticate():
             if self.setup:
-                account_service.create_account(username, password)
-                return username
+                key = account_service.create_account(username, password)
+                return username, key
             else:
                 account = account_service.authenticate(username, password)
                 if not account:
                     raise ValueError("用户名或密码不正确。")
-                return account["username"]
+                return account["username"], None
 
         value, error = BusyDialog(self, "正在创建账户" if self.setup else "正在登录", authenticate).execute()
         if error:
             self.error_label.setText(error)
             self.error_label.show()
             return
-        self.username = value
+        self.username, self.recovery_key = value
         self.password_edit.clear()
         if self.confirm_edit: self.confirm_edit.clear()
         self.accept()

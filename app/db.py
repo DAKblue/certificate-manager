@@ -103,6 +103,7 @@ def _ensure_schema_columns(connection):
     for name, declaration in (
         ("key_salt", "TEXT"), ("wrapped_dek", "TEXT"),
         ("encryption_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("recovery_salt", "TEXT"), ("recovery_wrapped_dek", "TEXT"),
     ):
         if name not in columns:
             connection.execute(f"ALTER TABLE local_account ADD COLUMN {name} {declaration}")

@@ -10,7 +10,7 @@ from app.version import APP_FULL_NAME, APP_SHORT_NAME, APP_VERSION
 from app.db import initialize_database
 from app.runtime import application_directory, configure_runtime
 from app.services.account_service import account_exists
-from .dialogs import LoginDialog
+from .dialogs import LoginDialog, RecoveryKeyDialog
 from .theme import ThemeManager
 from .icons import create_app_icon
 from .fonts import load_application_font
@@ -94,10 +94,20 @@ def main():
         while True:
             first_run = not account_exists()
             auth = LoginDialog(setup=first_run)
-            if auth.exec() != auth.DialogCode.Accepted:
-                break
+            accepted = auth.exec() == auth.DialogCode.Accepted
+            relaunch_setup = getattr(auth, "relaunch_setup", False)
+            username = auth.username
+            recovery_key = getattr(auth, "recovery_key", None)
             auth.deleteLater()
-            window = MainWindow(auth.username)
+            if relaunch_setup:
+                continue
+            if not accepted:
+                break
+            if first_run and recovery_key:
+                key_dialog = RecoveryKeyDialog(recovery_key, initial=True)
+                key_dialog.exec()
+                key_dialog.deleteLater()
+            window = MainWindow(username)
             window.show()
             result = app.exec()
             window.close()

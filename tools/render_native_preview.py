@@ -13,11 +13,19 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtCore import Qt, QRect
 from app.runtime import configure_runtime
 from app.db import initialize_database
-from app.services import attachment_service, certificate_service, category_service
+from app.services import account_service, attachment_service, certificate_service, category_service
 from desktop_ui.theme import ThemeManager
 from desktop_ui.window import MainWindow
 from desktop_ui.watermark_dialog import WatermarkExportDialog
-from desktop_ui.dialogs import AboutDialog, LocalFile, LoginDialog, CertificateDialog, CertificateDetailsDialog
+from desktop_ui.dialogs import (
+    AboutDialog,
+    ForgotPasswordDialog,
+    LocalFile,
+    LoginDialog,
+    RecoveryKeyDialog,
+    CertificateDialog,
+    CertificateDetailsDialog,
+)
 from desktop_ui.fonts import load_application_font
 from desktop_ui.widgets import RoundedMenu
 
@@ -68,6 +76,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="demo-", dir=output) as directory:
         paths = configure_runtime(directory)
         initialize_database(database_path=paths.database)
+        account_service.create_account("演示账户", "DemoPass123!")
         manager = ThemeManager(app)
         categories = category_service.list_categories()
         window = MainWindow("演示账户")
@@ -125,8 +134,16 @@ def main():
             watermark._render_preview()
             if watermark._composed.isNull():
                 raise RuntimeError(watermark.feedback.text())
-            for name, dialog in [("about", AboutDialog()), ("watermark", watermark), ("login", LoginDialog()), ("setup", LoginDialog(setup=True)),
-                                 ("edit", CertificateDialog(categories)), ("detail", CertificateDetailsDialog(ids[0]))]:
+            for name, dialog in [
+                ("about", AboutDialog()),
+                ("watermark", watermark),
+                ("login", LoginDialog()),
+                ("setup", LoginDialog(setup=True)),
+                ("forgot", ForgotPasswordDialog()),
+                ("recovery-key", RecoveryKeyDialog("ABCD-EFGH-JKLM-NPQR-STUV-WXYZ", initial=True)),
+                ("edit", CertificateDialog(categories)),
+                ("detail", CertificateDetailsDialog(ids[0])),
+            ]:
                 dialog.show(); app.processEvents()
                 dialog.grab().save(str(output / f"{mode}-{name}.png"))
                 if name == "edit":

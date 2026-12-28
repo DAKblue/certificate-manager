@@ -1,5 +1,6 @@
 import base64
 import math
+import shutil
 import threading
 import time
 from datetime import datetime, timezone
@@ -7,7 +8,8 @@ from datetime import datetime, timezone
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from ..db import connect_db
-from . import crypto_service as crypto
+from ..runtime import get_runtime_paths
+from . import backup_service, crypto_service as crypto
 
 _guard = threading.RLock()
 _failures = 0
@@ -49,6 +51,14 @@ def account_exists():
     return row is not None
 
 
+def _recovery_credentials(recovery_key: str, dek: bytes):
+    salt = crypto.generate_salt()
+    return (
+        base64.b64encode(salt).decode("ascii"),
+        crypto.wrap_dek(dek, recovery_key, salt),
+    )
+
+
 def create_account(username, password):
     username = (username or "").strip()
     if not 3 <= len(username) <= 40:
@@ -59,17 +69,24 @@ def create_account(username, password):
         raise ValueError("本机账户已经创建。")
 
     dek = crypto.generate_dek()
+    recovery_key = crypto.generate_recovery_key()
     with _guard:
         with connect_db() as connection:
             connection.execute(
                 """INSERT INTO local_account(id, username, password_hash, key_salt,
-                   wrapped_dek, encryption_version, created_at) VALUES (1, ?, ?, ?, ?, 1, ?)""",
-                (username, *_credentials(password, dek),
-                 datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                   wrapped_dek, encryption_version, recovery_salt, recovery_wrapped_dek,
+                   created_at) VALUES (1, ?, ?, ?, ?, 1, ?, ?, ?)""",
+                (
+                    username,
+                    *_credentials(password, dek),
+                    *_recovery_credentials(recovery_key, dek),
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                ),
             )
             migrate_plaintext_records(connection, dek)
         crypto.set_session_key(dek)
         reset_login_guard()
+    return recovery_key
 
 
 def _check_guard():
@@ -124,6 +141,90 @@ def change_password(current_password: str, new_password: str):
             "UPDATE local_account SET password_hash=?, key_salt=?, wrapped_dek=? WHERE id=1",
             _credentials(new_password, dek),
         )
+
+
+def has_recovery_key() -> bool:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT recovery_wrapped_dek FROM local_account WHERE id = 1"
+        ).fetchone()
+    return bool(row and row["recovery_wrapped_dek"])
+
+
+def regenerate_recovery_key(current_password: str) -> str:
+    with _guard, connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        account = connection.execute("SELECT * FROM local_account WHERE id=1").fetchone()
+        if not account or not check_password_hash(account["password_hash"], current_password or ""):
+            raise ValueError("当前密码不正确。")
+        dek = _unwrap(account, current_password)
+        recovery_key = crypto.generate_recovery_key()
+        connection.execute(
+            "UPDATE local_account SET recovery_salt=?, recovery_wrapped_dek=? WHERE id=1",
+            _recovery_credentials(recovery_key, dek),
+        )
+    return recovery_key
+
+
+def reset_password_with_recovery_key(recovery_key: str, new_password: str) -> str:
+    global _failures, _locked_until
+    if len(new_password or "") < 8:
+        raise ValueError("新密码至少需要8个字符。")
+    normalized = crypto.normalize_recovery_key(recovery_key)
+    with _guard:
+        _check_guard()
+        with connect_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            account = connection.execute("SELECT * FROM local_account WHERE id=1").fetchone()
+            if not account:
+                raise ValueError("尚未创建本机账户。")
+            if not account["recovery_wrapped_dek"] or not account["recovery_salt"]:
+                raise ValueError("当前账户尚未生成紧急恢复密钥，请使用原密码登录或选择清空重建。")
+            try:
+                dek = crypto.unwrap_dek(
+                    account["recovery_wrapped_dek"],
+                    normalized,
+                    base64.b64decode(account["recovery_salt"], validate=True),
+                )
+            except ValueError as exc:
+                _failures += 1
+                if _failures >= 5:
+                    _locked_until = time.monotonic() + 30
+                    _check_guard()
+                raise ValueError("紧急恢复密钥不正确。") from exc
+            connection.execute(
+                "UPDATE local_account SET password_hash=?, key_salt=?, wrapped_dek=?, encryption_version=1 WHERE id=1",
+                _credentials(new_password, dek),
+            )
+            username = account["username"]
+        crypto.set_session_key(dek)
+        reset_login_guard()
+        return username
+
+
+def reset_account_and_wipe_data():
+    """Last-resort local reset when both password and recovery key are lost."""
+    with _guard:
+        before_reset = backup_service.create_backup("before-reset")
+        with connect_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM certificates")
+            connection.execute("DELETE FROM categories WHERE is_builtin = 0")
+            connection.execute("DELETE FROM local_account")
+        paths = get_runtime_paths()
+        for folder in (paths.attachments, paths.exports):
+            folder.mkdir(parents=True, exist_ok=True)
+            for item in list(folder.iterdir()):
+                try:
+                    if item.is_symlink() or item.is_file():
+                        item.unlink()
+                    elif item.is_dir():
+                        shutil.rmtree(item)
+                except OSError:
+                    pass
+        crypto.clear_session_key()
+        reset_login_guard()
+        return before_reset
 
 
 def lock_session():
